@@ -41,6 +41,7 @@ fi
 (cd "$here" && lua5.5 tests/run.lua)
 rm -rf "$out"
 python3 "$client/tools/make_addon.py" --name "$NAME" --kind script --version "$version" --caps "$CAPS" \
+    --required-tlos EverQuest,Me,Spawn,Target --suggested-tlos Group,MoveUtils,Navigation,Spell,Stick,Zone \
     --dir "$here/autocombat" --author "$AUTHOR" --description "$DESCRIPTION" --min-client "$MIN_CLIENT" \
     --notes "https://github.com/$RELEASE_REPO/releases/tag/$tag" --out "$out"
 "$sign" sign "$key" "$out/hailstone-addon.txt"
