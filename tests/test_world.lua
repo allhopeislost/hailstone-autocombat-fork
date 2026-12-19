@@ -41,17 +41,26 @@ local function client(spawns, xtargets, target_id, me)
     PctEndurance = 100, CurrentMana = 1000, Combat = true, CombatState = "COMBAT", Pet = pet,
     Poisoned = me and me.poisoned, Diseased = me and me.diseased, Cursed = me and me.cursed,
     Class = value({ ID = me and me.class or 1 }),
+    Standing = me and me.standing, Ducking = me and me.ducking, Stunned = me and me.stunned,
+    StandState = me and me.stand_state,
     Casting = value({ Name = me and me.song, MyCastTime = me and me.song_ms }, me ~= nil and me.song ~= nil) })
   -- A client with /stick pause has Stick.Stopped (me.old_client: one without).
-  local stick = {}
-  if not (me and me.old_client) then stick.Stopped = false end
-  mq.TLO.Stick = value(stick)
   mq.TLO.EverQuest = value({ GameState = "INGAME" })
   mq.TLO.Group = value({ Members = 0, MainAssist = absent })
   mq.TLO.Navigation = value({ Active = false, MeshLoaded = true, MeshComplete = true, TilesBuilt = 1, TilesTotal = 1 })
   mq.TLO.Navigation.PathLength = function() return function() return 100 end end
   mq.TLO.Zone = value({ ShortName = "testzone" })
   mq.TLO.Target = { ID = function() return state.target_id end }
+  -- A plugin's TLO (Stick, MoveUtils) from state.plugin_tlos, each lookup counted in state.tlo_reads; absent unless set.
+  state.plugin_tlos, state.tlo_reads = {}, {}
+  -- A client with /stick pause has Stick.Stopped (me.old_client: one without).
+  local stick = {}
+  if not (me and me.old_client) then stick.Stopped = false end
+  state.plugin_tlos.Stick = value(stick)
+  setmetatable(mq.TLO, { __index = function(_, name)
+    state.tlo_reads[name] = (state.tlo_reads[name] or 0) + 1
+    return state.plugin_tlos[name]
+  end })
   mq.TLO.Spawn = function(query)
     local id = tonumber(query:match("^id (%d+)$"))
     local name = query:match("^pc =(.+)$")
@@ -237,4 +246,95 @@ case("world: a bard's song: its name and its own cast time", function()
   local o = other.read(settings.defaults())
   eq(o.me.bard, false, "not a bard")
   eq(o.me.casting_name, nil, "no song read")
+end)
+
+local function reposition_on()
+  local s = settings.defaults()
+  s.general.reposition = true
+  return s
+end
+
+case("world: with reposition on, the stick and a stalled walk are read", function()
+  local state, world = client({ { id = 9, hp = 100 } }, {}, 9)
+  state.plugin_tlos.Stick = value({ Active = true, Stopped = false, StickTarget = 9 })
+  state.plugin_tlos.MoveUtils = value({ Stuck = true })
+  local w = world.read(reposition_on())
+  eq(w.stick.active, true, "a stick runs")
+  eq(w.stick.stopped, false, "not yet within its distance")
+  eq(w.stick.target, 9, "the spawn it keeps to")
+  eq(w.move_stuck, true, "the walk has stalled")
+  state.plugin_tlos.Stick = value({ Active = false, Stopped = true, StickTarget = 0 })
+  state.plugin_tlos.MoveUtils = value({ Stuck = false })
+  w = world.read(reposition_on())
+  eq(w.stick.active, false, "no stick")
+  eq(w.stick.stopped, true, "the target within range")
+  eq(w.stick.target, 0, "no stick spawn")
+  eq(w.move_stuck, false, "the walk gains ground")
+end)
+
+case("world: with reposition on, a missing plugin TLO or member is unknown, not an error", function()
+  local state, world = client({}, {}, 0)
+  state.plugin_tlos.Stick = nil
+  local w = world.read(reposition_on())
+  check(w.stick ~= nil, "the stick table is there")
+  eq(w.stick.active, nil, "no Stick TLO: active unknown")
+  eq(w.stick.stopped, nil, "stopped unknown")
+  eq(w.stick.target, nil, "target unknown")
+  eq(w.move_stuck, nil, "no MoveUtils TLO: unknown")
+  state.plugin_tlos.Stick = value({ Active = true })
+  state.plugin_tlos.MoveUtils = value({ Stuck = nil })
+  w = world.read(reposition_on())
+  eq(w.stick.active, true, "the member there is read")
+  eq(w.stick.stopped, nil, "a member without a value is unknown")
+  eq(w.stick.target, nil, "and so is the id")
+  eq(w.move_stuck, nil, "Stuck without a value is unknown")
+end)
+
+case("world: with reposition off, the stick and MoveUtils are not read", function()
+  local state, world = client({}, {}, 0)
+  -- Stick.Stopped is read either way (whether /stick pause is there); Active and StickTarget only for reposition.
+  state.stick_member_reads = 0
+  local stick = value({ Active = true, Stopped = true, StickTarget = 9 })
+  state.plugin_tlos.Stick = setmetatable({}, { __index = function(_, name)
+    if name == "Active" or name == "StickTarget" then state.stick_member_reads = state.stick_member_reads + 1 end
+    return stick[name]
+  end })
+  state.plugin_tlos.MoveUtils = value({ Stuck = true })
+  local w = world.read(settings.defaults())
+  eq(w.stick, nil, "no stick state")
+  eq(w.move_stuck, nil, "no stuck state")
+  eq(state.stick_member_reads, 0, "the Stick's own members were not read")
+  eq(state.tlo_reads.MoveUtils, nil, "the MoveUtils TLO was not looked up")
+end)
+
+case("world: the player's stance: standing, ducking, stunned and the stand state; unknown on a client without them", function()
+  local _, world = client({}, {}, 0, { standing = false, ducking = true, stunned = true, stand_state = 111 })
+  local me = world.read(settings.defaults()).me
+  eq(me.standing, false, "not standing")
+  eq(me.ducking, true, "ducking")
+  eq(me.stunned, true, "stunned")
+  eq(me.stand_state, 111, "the stand state")
+  local _, up = client({}, {}, 0, { standing = true, stand_state = 100 })
+  local u = up.read(settings.defaults()).me
+  eq(u.standing, true, "standing")
+  eq(u.ducking, false, "not ducking")
+  local _, old = client({}, {}, 0, {})
+  local o = old.read(settings.defaults()).me
+  eq(o.standing, nil, "standing unknown")
+  eq(o.stand_state, nil, "stand state unknown")
+  eq(o.ducking, false, "ducking reads false")
+end)
+
+case("world and engine: a ducked player gets /stand and no /attack on", function()
+  local _, world = client({ { id = 9, hp = 100 } }, { { type = 1, spawn_id = 9 } }, 9,
+    { standing = false, ducking = true, stand_state = 111 })
+  local w = world.read(settings.defaults())
+  w.me.combat = false
+  local s = settings.defaults()
+  local e = engine.new()
+  local io = fake.io()
+  engine.start(e, io)
+  engine.tick(e, w, s, io)
+  check(io.has("/stand"), "stands up")
+  check(not io.has("/attack on"), "no /attack on while ducked")
 end)

@@ -31,6 +31,7 @@ local engine = require('lib.engine')
 local world_mod = require('lib.world')
 local rules = require('lib.rules')
 local mobcon = require('lib.mobcon')
+local reach_evidence = require('lib.reach_evidence')
 local whitelist = require('lib.whitelist')
 local server_mod = require('lib.server')
 local profiles = require('lib.profiles')
@@ -60,6 +61,12 @@ local MEM_PLAN_MS = 1000            -- how often the plan is made again (the spe
 local spell_cache = nil
 local con_cache = mobcon.new() -- bounded, per-zone faction results from OP_Consider packets
 local can_read_consider = false
+local REACH = reach_evidence.new()  -- swing and "too far" packet times, for repositioning (w.reach)
+local reach_tried = false           -- the reach packet handlers were tried (once, see watch_reach)
+local reach_me, reach_target = 0, 0 -- my spawn ID and my target's, from the last snapshot (0: none, record nothing)
+local reach_forgot_at = -1e9
+local reach_zone = nil              -- the zone the evidence belongs to: spawn numbers start over in each
+local REACH_FORGET_MS = 5000        -- how often evidence on spawns no longer on me or targeted is dropped
 
 local function say(text) hs.chat('[Auto Combat] ' .. text, 15) end
 
@@ -484,6 +491,13 @@ end
 
 -- ---------------------------------------------------------------- the window's functions
 
+-- The ids of a table keyed by them, as a list: a table keyed by ids would not cross to the window.
+local function id_list(t)
+  local out = {}
+  for id in pairs(t) do out[#out + 1] = id end
+  return out
+end
+
 hs.ui_function("state", function()
   return {
     open = open,
@@ -492,11 +506,8 @@ hs.ui_function("state", function()
     burn = E.burn,
     xtargets = xt_list,
     force_id = E.force_id,
-    ignored = (function() -- a list of ids: a table keyed by them would not cross to the window
-      local out = {}
-      for id in pairs(E.ignore) do out[#out + 1] = id end
-      return out
-    end)(),
+    ignored = id_list(E.ignore),
+    unreachable = id_list(E.reach.unreachable),
     fight_id = E.running and E.fight_id or 0,
     mode = S.mode,
     style = S.style,
@@ -535,6 +546,13 @@ hs.ui_function("profile", function(what, a, b, c)
   return ok == true or tostring(why or "That did not work.")
 end)
 hs.ui_function("catalog", function() return catalog end)
+-- The bounds the settings clamp to, so the window's inputs clamp the same way without the module.
+hs.ui_function("bounds", function()
+  return {
+    reposition_after = { settings_mod.REPOSITION_AFTER_MIN, settings_mod.REPOSITION_AFTER_MAX },
+    reposition_close = { settings_mod.REPOSITION_CLOSE_MIN, settings_mod.REPOSITION_CLOSE_MAX },
+  }
+end)
 hs.ui_function("spells", function(refresh) return spell_names(refresh) end)
 hs.ui_function("row_for_spell", function(name)
   if type(name) ~= "string" or name == "" then return nil end
@@ -702,6 +720,27 @@ end)
 -- and their associated notices; this avoids noisy, partly configured installs.
 can_read_consider = consider_hook and notice_hook
 
+-- Reach evidence (lib/reach_evidence.lua): my swings (OP_Damage) and the client's "too far" (OP_SimpleMessage).
+-- hs.on_packet has no way to take a handler off again, so the handlers are registered once, lazily, on the first tick
+-- repositioning is on (a player who never turns it on pays nothing), and stay: while the option is off, or Auto Combat
+-- is paused (no snapshot, so no IDs), they return at once. They never return true, which would drop the packet.
+local function watch_reach()
+  if reach_tried or not S.general.reposition then return end
+  reach_tried = true
+  local ok_damage = pcall(hs.on_packet, 'zone', 'in', reach_evidence.DAMAGE_OPCODE, function(_, data)
+    if not S.general.reposition then return false end
+    return reach_evidence.record_damage(REACH, data, reach_me, mq.gettime())
+  end)
+  local ok_message = pcall(hs.on_packet, 'zone', 'in', reach_evidence.MESSAGE_OPCODE, function(_, data)
+    if not S.general.reposition then return false end
+    return reach_evidence.record_message(REACH, data, reach_target, mq.gettime())
+  end)
+  REACH.known = ok_damage and ok_message
+  if not REACH.known then
+    say("cannot read combat packets here: a mob behind a door or with a large hitbox is not noticed when repositioning.")
+  end
+end
+
 -- ---------------------------------------------------------------- the loop
 
 local last_status = -1e9
@@ -715,11 +754,21 @@ while true do
   local list, hater_ids = xtargets()
   xt_list = list
   engine.update_marks(E, hater_ids, world_mod.alive, act)
+  -- Leaving the world (character select, a relog) drops the evidence even while paused: the client hands spawn
+  -- numbers out again in the same zone.
+  if S.general.reposition and mq.TLO.EverQuest.GameState() ~= "INGAME" then reach_evidence.forget(REACH, {}) end
+  watch_reach()
   local w = E.running and world_mod.read(S, allowed(), function(id, zone, now, name)
     mobcon.set_zone(con_cache, zone)
     return mobcon.lookup(con_cache, id, now, name)
   end) or nil
   if w and w.in_game then mobcon.set_zone(con_cache, w.zone) end
+  reach_me = w and w.in_game and tonumber(w.me.id) or 0
+  reach_target = w and w.in_game and w.target_id or 0
+  if w and w.in_game and (w.zone ~= reach_zone or w.now - reach_forgot_at >= REACH_FORGET_MS) then
+    reach_evidence.forget(REACH, w.zone == reach_zone and reach_evidence.live_ids(w) or {})
+    reach_forgot_at, reach_zone = w.now, w.zone
+  end
   if E.burn and engine.burn_tick(E, w and #w.haters or world_mod.hater_count(), act) then
     say("burn over: the extended target list is clear.")
   end
@@ -736,6 +785,7 @@ while true do
     E.status = mem.status -- the tick waits: a cast or a /stand would break it off
   elseif w then
     w.burn = E.burn
+    w.reach = S.general.reposition and REACH or nil
     w.me.burning = E.burn
     local ok, err = pcall(engine.tick, E, w, S, act)
     if not ok then

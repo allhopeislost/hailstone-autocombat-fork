@@ -15,6 +15,13 @@ M.CONS = { "grey", "green", "lightblue", "blue", "white", "yellow", "red" }
 M.MOB_CONS = { "Scowling", "Threateningly", "Dubious", "Apprehensive", "Indifferent",
   "Amiably", "Kindly", "Warmly", "Ally" }
 
+-- Reposition when the fight target cannot be hit: how long without a hit before it moves (seconds), and how close
+-- it steps in.
+M.REPOSITION_AFTER_MIN = 2
+M.REPOSITION_AFTER_MAX = 30
+M.REPOSITION_CLOSE_MIN = 1
+M.REPOSITION_CLOSE_MAX = 20
+
 function M.defaults()
   return {
     version = M.VERSION,
@@ -31,6 +38,9 @@ function M.defaults()
       action_gap = 0.4,           -- seconds between two actions
       song_rows_stop = false,     -- a bard: Spells rows may stop a repeating song (and a twist); off: they wait
       memorize_spells = false,    -- memorize the Spells rows into the gems, in their order, while it runs
+      reposition = false,         -- move when the fight target cannot be hit
+      reposition_after = 4,       -- reposition: seconds without a hit before it moves
+      reposition_close = 3,       -- reposition: the distance it steps in to
     },
     targeting = {
       priority = "lowest_hp",
@@ -240,6 +250,11 @@ function M.repair(given)
     out.rest[k] = number(out.rest[k], d.rest[k], 0, 100)
   end
   out.general.action_gap = number(out.general.action_gap, d.general.action_gap, 0.1, 5)
+  out.general.reposition = bool(out.general.reposition, d.general.reposition)
+  out.general.reposition_after = number(out.general.reposition_after, d.general.reposition_after,
+    M.REPOSITION_AFTER_MIN, M.REPOSITION_AFTER_MAX)
+  out.general.reposition_close = number(out.general.reposition_close, d.general.reposition_close,
+    M.REPOSITION_CLOSE_MIN, M.REPOSITION_CLOSE_MAX)
   -- Zone-specific whitelist is a dynamic map, so the shape-based fill cannot copy it.
   out.targeting.whitelist = whitelist.repair(given.targeting and given.targeting.whitelist)
   -- Lists and the camp (not in the defaults' shape).

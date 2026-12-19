@@ -31,6 +31,7 @@ local profs = nil                -- the profiles: { active, order, max, name_max
 local pd = { open = nil, name = "", copy = true, from = nil, parts = nil, err = nil }
 local cat = nil                  -- the conditions' catalog
 local PET_MIN, PET_REACH = 10, 140 -- pet hunt's distances, as lib/settings.lua (M.PET_MIN, M.PET_REACH) repairs them
+local B = nil                    -- the settings' bounds, as { lo, hi } by key
 local sel = { spells = nil, abilities = nil, items = nil } -- the selected row of each page
 local imported = {}               -- the last import's count, by page
 local whitelist_text = ""            -- the unsubmitted manual NPC name
@@ -1350,6 +1351,23 @@ local function generalPage(s)
   if v ~= nil then set("general.still_to_cast", v) end
   tip("Holds the stick and Auto Combat's walk until a cast is done, so moving does not interrupt it. " ..
     "Not for a bard. Needs Hailstone 0.7.4-beta or newer.")
+  v = check("Reposition when I cannot hit my target##acrepos", g.reposition)
+  if v ~= nil then set("general.reposition", v) end
+  tip("After a few seconds without a hit it steps closer, tries the other side and walks round to the mob; "
+    .. "out of sight it walks round first. Only with the stick on. Manual partial never moves you.")
+  if g.reposition and B then
+    local ra, rc = B.reposition_after, B.reposition_close
+    ui.SameLine()
+    ui.Text("after seconds")
+    ui.SameLine()
+    local a = number("##acrepafter", g.reposition_after, 60 * s, ra[1], ra[2])
+    if a then set("general.reposition_after", a) end
+    ui.SameLine()
+    ui.Text("closer distance")
+    ui.SameLine()
+    local c = number("##acrepclose", g.reposition_close, 60 * s, rc[1], rc[2])
+    if c then set("general.reposition_close", c) end
+  end
   section("Pet and autoskill", s)
   v = check("Send my pet on each new target##acpet", g.pet_attack)
   if v ~= nil then set("general.pet_attack", v) end
@@ -1450,7 +1468,8 @@ end
 
 -- ---------------------------------------------------------------- the extended target window
 -- The pack's extended target window (lib/xtarget.lua), covered by this one of the same name, with Force and Ignore on
--- each mob: a forced mob gets a pulsing gold outline and FORCED, an ignored one is faded, struck through and IGNORED.
+-- each mob: a forced mob gets a pulsing gold outline and FORCED, an ignored one is faded, struck through and IGNORED,
+-- one left for now as out of reach is faded and UNREACHABLE.
 -- An older client without lib/xtarget.lua keeps its own window.
 local FORCE = { 1.0, 0.78, 0.25, 1 }
 local MARK_W = 52 -- the buttons' part of a row (unscaled)
@@ -1486,25 +1505,29 @@ end
 local xtOk, xtarget = pcall(dofile, "lib/xtarget.lua")
 if not xtOk or type(xtarget) ~= "table" or not xtarget.window then xtarget = nil end
 
--- The mob in a slot (r.n, 0-based) and its marks, from the script's state.
+local function listed(ids, id)
+  for _, v in ipairs(ids or {}) do if v == id then return true end end
+  return false
+end
+
+-- The mob in a slot (r.n, 0-based) and its marks, from the script's state: forced, ignored, out of reach.
 local function slotMob(r)
   local x = (live.st.xtargets or {})[r.n + 1]
   if not x or (x.id or 0) == 0 then return nil end
-  local ignored = false
-  for _, id in ipairs(live.st.ignored or {}) do if id == x.id then ignored = true end end
-  return x, live.st.force_id == x.id, ignored
+  return x, live.st.force_id == x.id, listed(live.st.ignored, x.id), listed(live.st.unreachable, x.id)
 end
 
 local XT_ROW = {
   width = MARK_W,
   style = function(r)
-    local x, forced, ignored = slotMob(r)
+    local x, forced, ignored, unreachable = slotMob(r)
     if not x then return nil end
     if forced then
       local p = 0.55 + 0.45 * math.sin(ui.GetTime() * 5)
       return { ring = { FORCE[1], FORCE[2], FORCE[3], 0.5 + 0.4 * p }, tag = { "FORCED", FORCE } }
     end
     if ignored then return { alpha = 0.45, strike = true, tag = { "IGNORED", C.muted } } end
+    if unreachable then return { alpha = 0.45, tag = { "UNREACHABLE", C.muted } } end
     return nil
   end,
   draw = function(r, x0, y0, x1, y1, s)
@@ -1914,6 +1937,7 @@ ui.window("Auto Combat", function()
     rev = live.st.rev
   end
   cat = cat or live.P.catalog()
+  B = B or (live.P.bounds and live.P.bounds())
   if not S or not cat then return end
   hud.Window(nil, "Auto Combat", {
     shown = function() return live.st.open end,

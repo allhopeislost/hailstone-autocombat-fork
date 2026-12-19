@@ -29,7 +29,8 @@ function case(name, fn)
 end
 
 for _, file in ipairs({ "test_settings", "test_conditions", "test_rules", "test_targeting", "test_engine", "test_world",
-    "test_mobcon", "test_whitelist", "test_server", "test_profiles", "test_session", "test_character_copy", "test_memorize" }) do
+    "test_mobcon", "test_whitelist", "test_server", "test_profiles", "test_session", "test_character_copy", "test_memorize",
+    "test_reach_evidence", "test_reach_verdict", "test_reach_ladder", "test_reach" }) do
   require(file)
 end
 
