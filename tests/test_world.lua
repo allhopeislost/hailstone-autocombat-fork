@@ -290,21 +290,21 @@ case("world: with reposition on, a missing plugin TLO or member is unknown, not 
   eq(w.move_stuck, nil, "Stuck without a value is unknown")
 end)
 
-case("world: with reposition off, the stick and MoveUtils are not read", function()
+case("world: with reposition off, the stick is still read but MoveUtils is not", function()
   local state, world = client({}, {}, 0)
-  -- Stick.Stopped is read either way (whether /stick pause is there); Active and StickTarget only for reposition.
-  state.stick_member_reads = 0
-  local stick = value({ Active = true, Stopped = true, StickTarget = 9 })
-  state.plugin_tlos.Stick = setmetatable({}, { __index = function(_, name)
-    if name == "Active" or name == "StickTarget" then state.stick_member_reads = state.stick_member_reads + 1 end
-    return stick[name]
-  end })
+  -- The stick is read either way: the fight faces the mob when the client ends our stick by itself, reposition or not.
+  -- A stalled walk only matters to repositioning, so MoveUtils stays unread.
+  state.plugin_tlos.Stick = value({ Active = false, Stopped = false, StickTarget = 0 })
   state.plugin_tlos.MoveUtils = value({ Stuck = true })
   local w = world.read(settings.defaults())
-  eq(w.stick, nil, "no stick state")
+  check(w.stick ~= nil, "the stick state is there")
+  eq(w.stick.active, false, "the stick is not running")
+  eq(w.stick.target, 0, "no stick spawn")
   eq(w.move_stuck, nil, "no stuck state")
-  eq(state.stick_member_reads, 0, "the Stick's own members were not read")
   eq(state.tlo_reads.MoveUtils, nil, "the MoveUtils TLO was not looked up")
+  state.plugin_tlos.Stick = nil
+  w = world.read(settings.defaults())
+  eq(w.stick.active, nil, "no Stick TLO: unknown, not an error")
 end)
 
 case("world: the player's stance: standing, ducking, stunned and the stand state; unknown on a client without them", function()

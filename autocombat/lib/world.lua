@@ -318,9 +318,11 @@ function M.read(settings, allowed, faction_lookup)
   w.nav_active = mq.TLO.Navigation.Active() == true
   -- /stick pause and unpause (Hailstone 0.7.4-beta), which came with Stick.Stopped: a boolean there, nothing before.
   w.can_hold = type(tlo_member("Stick", "Stopped")) == "boolean"
-  -- Repositioning watches the stick and a stalled walk; without it these TLOs are not read at all.
+  -- Whether our stick still runs: the fight faces the mob once the client ends it by itself, and repositioning sticks
+  -- again. Cheap (three members of one TLO), so always read.
+  w.stick = stick_table()
+  -- A stalled walk only matters to repositioning; without it MoveUtils is not read at all.
   if settings.general.reposition then
-    w.stick = stick_table()
     w.move_stuck = tlo_bool("MoveUtils", "Stuck")
   end
   w.zone = mq.TLO.Zone.ShortName() or ""

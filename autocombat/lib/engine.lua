@@ -21,7 +21,7 @@ local M = {}
 
 local SKIP_MS = 5 * 60 * 1000 -- a mob given up on is left this long
 local NO_PATH_MS = 20 * 1000  -- a mob with no path while the zone's mesh is still being built is tried again after this
-local FACE_MS = 1000          -- how often a fight target is faced when not sticking
+local FACE_MS = 1000          -- how often a fight target is faced when not sticking, or our stick is gone
 local ASSIST_MS = 1500        -- how often /assist asks again while there is nothing to fight
 local LOOK_MS = 1000          -- hunter: how often it looks for a mob
 local SIT_RETRY_MS = 3000     -- resting: how often /sit is sent again while the player is not sitting yet
@@ -598,6 +598,14 @@ local function watch_reach(e, world, s, io, f, partial, pet_hunt)
   end
 end
 
+-- Whether the client says the stick is not running, or runs on another spawn than fight target id. nil fields are
+-- unknown and say nothing.
+local function stick_gone(stick, id)
+  if stick == nil then return false end
+  if stick.active == false then return true end
+  return stick.target ~= nil and stick.target ~= id
+end
+
 local function fight(e, world, s, io, f)
   if f.id ~= e.fight_id then
     e.fight_id = f.id
@@ -641,13 +649,20 @@ local function fight(e, world, s, io, f)
   local t = world.target
   stand_up(e, world, io)
   if not upright(world.me) then e.status = "Fighting " .. (f.name or "?") .. " (not standing)" end
-  if s.general.stick and not partial and not pet_hunt then
+  local sticking = s.general.stick and not partial and not pet_hunt
+  -- The client may end our stick by itself (a mesh walk that gets no nearer, the player's movement keys) without a
+  -- word and without turning to the mob: then nothing faces it, so we do. Unknown (an older client) counts as running.
+  -- Sticking again is the watchdog's (reposition), not this.
+  local stick_lost = sticking and e.stick_id == f.id and not walk and not e.held and stick_gone(world.stick, f.id)
+  if sticking then
     -- A stick would end the watchdog's walk: it sticks again itself when the walk is over.
     if e.stick_id ~= f.id and not e.held and not walk then
       io.cmd(stick_words(s, f, watchdog.fix(e.reach, s, f.id)))
       e.stick_id = f.id
     end
-  elseif world.now - e.last_face >= FACE_MS and not world.me.moving and not world.me.casting then
+  end
+  if (not sticking or stick_lost) and world.now - e.last_face >= FACE_MS and not world.me.moving
+      and not world.me.casting then
     io.cmd('/face fast')
     e.last_face = world.now
   end
