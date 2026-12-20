@@ -961,6 +961,80 @@ local function count(io, line)
   return n
 end
 
+-- A fight on mob 9 with the stick on; the first tick sticks. `stick` is what the client says of the stick after.
+local function stuck_fight(stick, given)
+  local s, e, io = setup(given or {})
+  local mob = fake.spawn({ id = 9, name = "a gnoll", distance = 17 })
+  local w = fake.world({ haters = { mob }, target = mob, me = { combat = true } })
+  engine.tick(e, w, s, io)
+  check(io.has("/stick id 9"), "sticks")
+  check(not io.has("/face fast"), "no face on the tick it sticks")
+  w.stick = stick
+  io.clear()
+  return s, e, io, w
+end
+
+local FACE_MS = 1000 -- engine.lua FACE_MS
+
+case("engine: a stick the client ended by itself: the mob is faced once a second, never stuck again here", function()
+  local s, e, io, w = stuck_fight({ active = false, target = 0 })
+  w.now = w.now + 100
+  engine.tick(e, w, s, io)
+  eq(count(io, "/face fast"), 1, "faced")
+  io.clear()
+  w.now = w.now + FACE_MS - 1
+  engine.tick(e, w, s, io)
+  eq(count(io, "/face fast"), 0, "not again within the gap")
+  w.now = w.now + 1
+  engine.tick(e, w, s, io)
+  eq(count(io, "/face fast"), 1, "again after it")
+  for _, l in ipairs(io.lines) do check(not l:find("^/stick"), "no /stick from the fight: " .. l) end
+  -- Moving or casting: not faced.
+  io.clear()
+  w.now = w.now + FACE_MS
+  w.me.moving = true
+  engine.tick(e, w, s, io)
+  w.me.moving, w.me.casting = false, true
+  engine.tick(e, w, s, io)
+  eq(count(io, "/face fast"), 0, "not while moving or casting")
+end)
+
+case("engine: a stick on another spawn counts as gone; a running or unknown stick is not faced", function()
+  local s, e, io, w = stuck_fight({ active = true, target = 12 })
+  w.now = w.now + 100
+  engine.tick(e, w, s, io)
+  eq(count(io, "/face fast"), 1, "on another spawn: faced")
+  local function quiet(stick, what)
+    local s2, e2, io2, w2 = stuck_fight(stick)
+    for _ = 1, 3 do
+      w2.now = w2.now + FACE_MS
+      engine.tick(e2, w2, s2, io2)
+    end
+    eq(count(io2, "/face fast"), 0, what)
+  end
+  quiet({ active = true, target = 9 }, "running on the mob: not faced")
+  quiet({ active = true }, "running, target unknown: not faced")
+  quiet({}, "nothing known: not faced")
+  quiet(nil, "no Stick TLO: not faced")
+end)
+
+case("engine: a stick gone while held for a cast is not faced; Manual partial faces as before, nothing more", function()
+  local s, e, io, w = stuck_fight({ active = false, target = 0 })
+  e.held, e.held_at = true, w.now
+  w.now = w.now + 100
+  engine.tick(e, w, s, io)
+  eq(count(io, "/face fast"), 0, "held: not faced")
+  -- Partial never sticks: its own face, once a second, whatever the client says of a stick.
+  local sp, ep, iop = setup({ style = "partial" })
+  local mob = fake.spawn({ id = 9 })
+  local wp = fake.world({ target = mob, me = { combat = true }, stick = { active = false, target = 0 } })
+  engine.tick(ep, wp, sp, iop)
+  wp.now = wp.now + FACE_MS - 1
+  engine.tick(ep, wp, sp, iop)
+  eq(count(iop, "/face fast"), 1, "once within the gap")
+  for _, l in ipairs(iop.lines) do check(not l:find("^/stick"), "partial: no stick: " .. l) end
+end)
+
 case("engine: a cast holds the stick until it is over, then lets it go on", function()
   local s, e, io = setup({ spells = { { name = "Flame Lick", target = "enemy" } } })
   local mob = fake.spawn({ id = 9, distance = 12 })
@@ -1345,6 +1419,14 @@ local function reach_corner_walk(given, idle)
   io.clear()
   return s, e, io, w
 end
+
+case("engine: a stick gone while the watchdog's walk round runs: the walk is not fought with a face", function()
+  local s, e, io, w = reach_corner_walk()
+  w.stick = { active = false, target = 0 }
+  run_for(e, w, s, io, REACH_TICK_MS * 3)
+  check(e.reach.walk ~= nil and e.nav ~= nil, "the walk still runs")
+  eq(count(io, "/face fast"), 0, "no face during the walk")
+end)
 
 case("engine: reposition, a mob round a corner: a walk round after the wait, the stick again, then closer", function()
   local s, e, io, w = reach_fight(nil, { los = false })

@@ -297,7 +297,9 @@ those rows wait meanwhile (they show "singing"). Tick **Let spell rows stop my s
 stop the song: a Spells row then stops it and casts on its next try; the song that repeats is never cast again. A
 camp pull with a spell stops the song first, then pulls. A singing bard does not sit to rest.
 
-Your own movement keys stop any walk or `/stick` it started. Auto Combat pauses by itself when you die, when your
+Your own movement keys stop any walk or `/stick` it started. When a `/stick` ends this way, or the client ends it
+because the mob cannot be reached any closer, Auto Combat keeps turning you to face the mob (needs a client with the
+`Stick` TLO). Auto Combat pauses by itself when you die, when your
 health falls below the mark you set on the Rest page, or when the server does not allow the mode.
 
 ## For server owners
