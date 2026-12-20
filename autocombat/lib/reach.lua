@@ -15,6 +15,10 @@ M.UNREACHABLE_MS = 30000 -- a mob given up on while other mobs are on the player
 -- A walk round not yet seen running counts as ended only after this, so a snapshot read before the client started it
 -- is not taken as an arrival.
 M.WALK_START_MS = 1000
+-- The client's /nav to a point is done within this (docs/navigation.md): a step back that got this near is over.
+M.BACK_ARRIVED = 2
+-- Player and mob closer than this on the flat give no way to call "away"; there is no step back then.
+M.BACK_MIN_SPLIT = 0.1
 
 -- The verdict's reasons and the ladder's actions in plain words, for the log and the status.
 local REASONS = {
@@ -28,6 +32,8 @@ local DOING = {
   closer = "moving closer",
   flip = "trying the other side",
   walk = "walking round over the mesh",
+  back = "stepping back",
+  wait_follow = "waiting for the mob to follow",
   walk_done = "the walk is over, sticking again",
   give_up = "giving up for now",
 }
@@ -36,8 +42,9 @@ M.STICKS = { restick = true, closer = true, flip = true, walk_done = true }
 
 -- The state for one fight target, started over: the ladder, the closing-in track, the mob they belong to (0: none),
 -- when the watchdog first saw it, whether it moves the player now, its walk round over the mesh (nil, or { distance,
--- at, seen }: how near, when it was sent or let go after a hold, whether the client was seen walking it; always to
--- the mob `id`), and the mob it last gave up on.
+-- at, seen, back }: how near, when it was sent or let go after a hold, whether the client was seen walking it; always
+-- to the mob `id`; a step back has `back`, the point { x, y, z } it walks to, instead), and the mob it last gave up
+-- on. During the follow wait only { waiting = true } remains in walk.
 function M.reset(st)
   st.ladder = reach_ladder.new()
   st.track = reach_verdict.new_track()
@@ -135,6 +142,17 @@ function M.walks_to(st, f_id)
   return st.walk ~= nil and st.id == f_id
 end
 
+-- The point a step back walks to: BACK_DISTANCE from the player straight away from mob f on the flat, at the player's
+-- own height (the walk over the mesh finds the ground). nil without positions, or with the two (nearly) on one spot.
+function M.back_point(me, f)
+  if not (me.x and me.y and me.z and f.x and f.y) then return nil end
+  local dx, dy = me.x - f.x, me.y - f.y
+  local split = math.sqrt(dx * dx + dy * dy)
+  if split < M.BACK_MIN_SPLIT then return nil end
+  local scale = reach_ladder.BACK_DISTANCE / split
+  return { x = me.x + dx * scale, y = me.y + dy * scale, z = me.z }
+end
+
 -- The mode allowed to reposition the player, or nil: reposition and stick on, not pet hunt, not Manual partial.
 function M.movement_mode(s, pet_hunt)
   local partial = s.mode == "manual" and s.style == "partial"
@@ -156,12 +174,21 @@ function M.walk_let_go(st, now)
   if st.walk then st.walk.at, st.walk.seen = now, false end
 end
 
--- The walk round is over: the client stopped walking (after it was seen walking, or once it had time to start), or
--- the player is within the close distance d3.
+-- Whether the player got to where walk goes: within the close distance d3 of the mob, or for a step back at its point.
+local function got_there(walk, me, s, d3)
+  local p = walk.back
+  if not p then return d3 ~= nil and d3 <= s.general.reposition_close end
+  if not (me.x and me.y) then return false end
+  local dx, dy = me.x - p.x, me.y - p.y
+  return math.sqrt(dx * dx + dy * dy) <= M.BACK_ARRIVED
+end
+
+-- The walk round (or step back) is over: the client stopped walking (after it was seen walking, or once it had time to
+-- start), or the player got there.
 local function arrived(st, world, s, d3)
   local walk = st.walk
-  if not walk then return false end
-  if d3 and d3 <= s.general.reposition_close then return true end
+  if not walk or walk.waiting then return false end
+  if got_there(walk, world.me, s, d3) then return true end
   if world.nav_active then
     walk.seen = true
     return false
@@ -169,12 +196,22 @@ local function arrived(st, world, s, d3)
   return walk.seen or world.now - walk.at >= M.WALK_START_MS
 end
 
--- The verdict's and the ladder's inputs for fight target f: verdict cfg, verdict ctx, ladder cfg, ladder ctx.
+-- The step back's point for fight target f, or nil when it cannot help: the mob is not on the player (ctx.hater), is
+-- known to be rooted (it cannot follow; unknown counts as free), the player is not within its melee reach (it already
+-- has to come to the player), or there is no way away.
+local function back_from(me, f, ctx)
+  if not ctx.hater or f.rooted == true or not reach_verdict.in_reach(me, f) then return nil end
+  return M.back_point(me, f)
+end
+
+-- The verdict's and the ladder's inputs for fight target f: verdict cfg, verdict ctx, ladder cfg, ladder ctx, and the
+-- step back's point (nil: none).
 local function inputs(st, world, s, f, ctx)
   local me, g, stick = world.me, s.general, world.stick or {}
   -- Our stick runs while we sent one and the client does not say it is off (unknown counts as running).
   local our_stick = ctx.stick_sent and stick.active ~= false
   local d3 = reach_verdict.distance(me, f)
+  local back = back_from(me, f, ctx)
   local verdict_ctx = {
     fight_since = st.since,
     melee = g.attack == true,
@@ -193,8 +230,9 @@ local function inputs(st, world, s, f, ctx)
     move_stuck = world.move_stuck == true,
     distance = d3,
     walk_arrived = arrived(st, world, s, d3),
+    back = back ~= nil,
   }
-  return { stick_distance = g.stick_distance }, verdict_ctx, ladder_cfg, ladder_ctx
+  return { stick_distance = g.stick_distance }, verdict_ctx, ladder_cfg, ladder_ctx, back
 end
 
 -- What a give-up on fight target f means; the flags tell the engine. `tell`: the player has not heard of it yet for
@@ -217,12 +255,21 @@ local function give_up(st, s, f, act, now, ctx)
   act.left = true
 end
 
--- What the engine carrying out `act` on fight target f means for the state.
-local function took(st, s, f, act, now, ctx)
+-- What the engine carrying out `act` on fight target f means for the state. A step back gets its point on the action
+-- (`point`, the table the walk keeps) for the engine.
+local function took(st, s, f, act, now, ctx, back)
   if act.kind == "walk_done" then st.walk = nil end
   if act.kind == "walk" then
     st.walk = { distance = act.distance, at = now, seen = false }
     st.busy = true
+  elseif act.kind == "back" then
+    act.point = back
+    st.walk = { back = back, at = now, seen = false }
+    st.busy = true
+  elseif act.kind == "wait_follow" then
+    -- Hold off rows and the ordinary stick, but discard the destination so
+    -- the engine cannot restart the retreat while the mob follows.
+    st.walk = { waiting = true }
   elseif M.STICKS[act.kind] then
     st.busy = true
   elseif act.kind == "give_up" then
@@ -241,9 +288,9 @@ local function status(st, f, verdict, partial)
 end
 
 -- One watchdog tick on fight target f: judge whether it can be hit, and take the ladder's next step. ctx: { partial,
--- pet_hunt, standing, stick_sent (a stick of ours was sent), walk_sent (a walk of ours runs), forced, hunted, fought
--- (see give_up) }. Returns the action the engine must carry out (nil: none) and the status line (nil: the engine's
--- own).
+-- pet_hunt, standing, stick_sent (a stick of ours was sent), walk_sent (a walk of ours runs), hater (f is on the
+-- player), forced, hunted, fought (see give_up) }. Returns the action the engine must carry out (nil: none) and the
+-- status line (nil: the engine's own).
 function M.watch(st, world, s, f, ctx)
   if st.id ~= f.id then
     M.reset(st)
@@ -252,13 +299,13 @@ function M.watch(st, world, s, f, ctx)
   -- Not standing, the player cannot swing: the time down is not judged, and the grace and the silent swings count
   -- from when the player stands again.
   if not ctx.standing then st.since = world.now end
-  local verdict_cfg, verdict_ctx, ladder_cfg, ladder_ctx = inputs(st, world, s, f, ctx)
+  local verdict_cfg, verdict_ctx, ladder_cfg, ladder_ctx, back = inputs(st, world, s, f, ctx)
   local verdict = reach_verdict.assess(world.me, f, world.reach, world.now, verdict_cfg, verdict_ctx)
   -- A walk round runs to its end whatever the verdict says; it still moves the player.
   if verdict == "ok" and not st.walk then st.busy = false end
   if verdict == "ok" then st.gave_up = 0 end
   local act = reach_ladder.step(st.ladder, verdict, world.now, ladder_cfg, ladder_ctx)
-  if act then took(st, s, f, act, world.now, ctx) end
+  if act then took(st, s, f, act, world.now, ctx, back) end
   return act, status(st, f, verdict, ctx.partial)
 end
 

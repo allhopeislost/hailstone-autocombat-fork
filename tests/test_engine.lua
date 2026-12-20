@@ -1428,7 +1428,8 @@ case("engine: a stick gone while the watchdog's walk round runs: the walk is not
   eq(count(io, "/face fast"), 0, "no face during the walk")
 end)
 
-case("engine: reposition, a mob round a corner: a walk round after the wait, the stick again, then closer", function()
+case("engine: reposition, a mob round a corner: a walk round after the wait, the stick again, then the other side",
+  function()
   local s, e, io, w = reach_fight(nil, { los = false })
   io.clear()
   run_for(e, w, s, io, REACH_FIRST_MS - REACH_TICK_MS)
@@ -1451,12 +1452,12 @@ case("engine: reposition, a mob round a corner: a walk round after the wait, the
   io.clear()
   run_for(e, w, s, io, REACH_TICK_MS)
   check(io.has("/cast 1"), "the rows fire again")
-  -- Still no sight: a step closer after the retry gap.
+  -- Still no sight: the other side after the retry gap, no step closer.
   io.clear()
   run_for(e, w, s, io, reach_ladder.RETRY_MS - REACH_TICK_MS)
-  eq(table.concat(sticks(io), ", "), "/stick id 9 3", "steps closer")
-  check(logged(e, "Cannot hit a gnoll (not in sight): moving closer"), "says so: " .. e.last)
-  -- Then the other side is tried, then it gives up: nothing moves any more, so no "(repositioning)".
+  eq(table.concat(sticks(io), ", "), "/stick id 9 3 behind", "the other side")
+  check(logged(e, "Cannot hit a gnoll (not in sight): trying the other side"), "says so: " .. e.last)
+  -- Then it gives up: nothing moves any more, so no "(repositioning)".
   local gave_up = run_until(e, w, s, io, REACH_LONG_MS, function() return logged(e, "giving up for now") end)
   check(gave_up, "gives up after the last rung")
   eq(e.status, "Cannot reach a gnoll", "the status after giving up")
@@ -1581,6 +1582,162 @@ case("engine: a walk round ends on a new fight target, the mob's death, a pause 
   io.clear()
   run_for(e, w, s, io, REACH_TICK_MS)
   check(not io.has("/nav id 9 distance=" .. reach_ladder.WALK_DISTANCE), "profile switch: no walk again")
+end)
+
+-- A mob on the player, out of sight, MOB_SIDE east of the player (at 0, 0, 0) and within its melee reach: sunk into
+-- the ground, say. Ticks until the watchdog's first action. `mob_opts` and `world_opts` add to it.
+local REACH_MOB_SIDE = 10
+local function reach_sunk(mob_opts, world_opts, given)
+  given = given or {}
+  given.general, given.spells = { reposition = true }, REACH_HEAL
+  local o = { los = false, distance = REACH_MOB_SIDE, x = REACH_MOB_SIDE, y = 0, z = 0 }
+  for k, v in pairs(mob_opts or {}) do o[k] = v end
+  local wo = { me = { combat = true, hp = 30 }, spells = REACH_HEAL_SPELLS }
+  for k, v in pairs(world_opts or {}) do wo[k] = v end
+  local s, e, io, w = reach_fight(given, o, wo)
+  io.clear()
+  run_for(e, w, s, io, REACH_FIRST_MS)
+  return s, e, io, w
+end
+
+-- The step back from the mob in reach_sunk: BACK_DISTANCE west of the player, on the far side from the mob.
+local REACH_BACK_NAV = string.format("/nav locxyz %.1f 0.0 0.0", -reach_ladder.BACK_DISTANCE)
+
+case("engine: reposition, a mob on the player in reach but out of sight: a step back, a wait, the stick again",
+  function()
+  local s, e, io, w = reach_sunk()
+  eq(table.concat(sticks(io), ", "), REACH_BACK_NAV, "steps back away from the mob")
+  check(logged(e, "Cannot hit a gnoll (not in sight): stepping back"), "says so: " .. e.last)
+  eq(e.status, "Fighting a gnoll (repositioning)", "the status")
+  -- The client walks it: the rows wait, and nothing is sent again.
+  w.nav_active = true
+  io.clear()
+  run_for(e, w, s, io, 2 * REACH_TICK_MS)
+  eq(#sticks(io), 0, "sent once: " .. table.concat(sticks(io), ", "))
+  check(not io.has("/cast 1"), "the rows wait while stepping back")
+  -- At the point: the mob gets RETRY_MS to follow, then the stick again.
+  w.nav_active = false
+  run_for(e, w, s, io, reach_ladder.RETRY_MS)
+  eq(#sticks(io), 0, "no stick while the mob follows: " .. table.concat(sticks(io), ", "))
+  check(not io.has("/cast 1"), "the rows wait for the mob too")
+  run_for(e, w, s, io, REACH_TICK_MS)
+  eq(table.concat(sticks(io), ", "), "/stick id 9 3", "the stick again")
+  eq(e.nav, nil, "no walk of ours")
+  io.clear()
+  run_for(e, w, s, io, REACH_TICK_MS)
+  check(io.has("/cast 1"), "the rows fire again")
+end)
+
+case("engine: reposition, ripostes on a mob out of sight do not count as hitting it", function()
+  local s, e, io, w = reach_fight({ general = { reposition = true } },
+    { los = false, distance = REACH_MOB_SIDE, x = REACH_MOB_SIDE },
+    { reach = { known = true, swing = {}, told_far = {} } })
+  io.clear()
+  run_for(e, w, s, io, REACH_FIRST_MS, function(x) x.reach.swing[9] = x.now end)
+  eq(table.concat(sticks(io), ", "), REACH_BACK_NAV, "steps back all the same")
+end)
+
+case("engine: a retreat stops on arrival or timeout before waiting for the mob", function()
+  for _, arrived in ipairs({ false, true }) do
+    local s, e, io, w = reach_sunk()
+    w.nav_active = true
+    io.clear()
+    if arrived then
+      w.me.x = -reach_ladder.BACK_DISTANCE
+    else
+      run_for(e, w, s, io, reach_ladder.WALK_MS - REACH_TICK_MS)
+      eq(#sticks(io), 0, "keeps walking until the deadline")
+    end
+    run_for(e, w, s, io, REACH_TICK_MS)
+    eq(table.concat(sticks(io), ", "), "/nav stop", "stop before waiting")
+    eq(e.nav, nil, "no active navigation during the wait")
+    io.clear()
+    run_for(e, w, s, io, reach_ladder.RETRY_MS - REACH_TICK_MS)
+    eq(#sticks(io), 0, "no restart during the wait")
+    check(not io.has("/cast 1"), "rows still wait")
+    run_for(e, w, s, io, REACH_TICK_MS)
+    eq(table.concat(sticks(io), ", "), "/stick id 9 3", "stick once without stopping another walk")
+  end
+end)
+
+case("engine: Manual partial cancels a follow wait without resuming or stopping navigation", function()
+  local s, e, io, w = reach_sunk()
+  w.nav_active = true
+  w.me.x = -reach_ladder.BACK_DISTANCE
+  run_for(e, w, s, io, REACH_TICK_MS)
+  check(io.has("/nav stop"), "retreat ended")
+  io.clear()
+  s.style = "partial"
+  run_for(e, w, s, io, reach_ladder.RETRY_MS + REACH_TICK_MS)
+  eq(e.reach.walk, nil, "wait discarded")
+  eq(#sticks(io), 0, "no delayed stick or extra navigation command")
+  check(io.has("/cast 1"), "rows resume after cancellation")
+end)
+
+case("engine: sight returns during a re-stick, so no retreat for silent swings or too far", function()
+  for _, far in ipairs({ false, true }) do
+    local s, e, io, w = reach_sunk(nil, { stick = { active = false, target = 0 } })
+    check(io.has("/stick id 9"), "the lost stick was tried first")
+    io.clear()
+    w.target.los = true
+    w.stick = { active = true, target = 9 }
+    w.reach = { known = true, swing = {}, told_far = {} }
+    run_for(e, w, s, io, reach_ladder.RETRY_MS, function(x)
+      if far then x.reach.told_far[9] = x.now end
+    end)
+    eq(table.concat(sticks(io), ", "), "/stick id 9 3", "steps closer for the current reason")
+    eq(e.reach.ladder.round, 1, "same round")
+  end
+end)
+
+case("engine: reposition, no step back for a mob not on the player, out of reach, on one spot, rooted or in Assist",
+  function()
+  local walk_round = "/nav id 9 distance=" .. reach_ladder.WALK_DISTANCE
+  local function first(mob_opts, world_opts, given)
+    local _, _, io = reach_sunk(mob_opts, world_opts, given)
+    return table.concat(sticks(io), ", ")
+  end
+  -- Not on the player: the mob forced, the player's target, with nothing on the extended target list.
+  local s, e, io, w = reach_fight({ general = { reposition = true } },
+    { los = false, distance = REACH_MOB_SIDE, x = REACH_MOB_SIDE }, { haters = {} })
+  engine.force(e, 9, "a gnoll", io)
+  io.clear()
+  check(run_until(e, w, s, io, REACH_LONG_MS, function() return io.has(walk_round) end), "not on the player: walks")
+  check(not table.concat(sticks(io), ", "):find("locxyz"), "not on the player: no step back")
+  local reach_verdict = require('lib.reach_verdict')
+  local far = reach_verdict.MIN_MELEE_RANGE + reach_verdict.RANGE_PAD + 1
+  eq(first({ distance = far, x = far }), walk_round, "beyond its reach: the walk round")
+  eq(first({ x = 0 }), walk_round, "on the player's spot: the walk round")
+  eq(first({ rooted = true }), walk_round, "rooted, it cannot follow: the walk round")
+  eq(first({ rooted = false }), REACH_BACK_NAV, "known not rooted: the step back")
+  local tank = fake.spawn({ id = 3, name = "Tank", npc = false })
+  eq(first({ hp = 40 }, { assist = tank }, { mode = "assist" }), walk_round, "Assist: the walk round")
+end)
+
+case("engine: a step back stops on a pause, a mode change and the mob's death", function()
+  local function stopped(e, io, what)
+    check(io.has("/nav stop"), what .. ": the walk stops")
+    eq(e.nav, nil, what .. ": no walk of ours")
+    eq(e.reach.walk, nil, what .. ": the walk is forgotten")
+  end
+  local s, e, io, w = reach_sunk()
+  io.clear()
+  engine.pause(e, io, "test")
+  stopped(e, io, "pause")
+
+  s, e, io, w = reach_sunk()
+  io.clear()
+  s.style = "partial"
+  s.mode = "manual"
+  run_for(e, w, s, io, REACH_TICK_MS)
+  stopped(e, io, "Manual partial")
+
+  s, e, io, w = reach_sunk()
+  io.clear()
+  w.haters[1].dead = true
+  w.haters = {}
+  run_for(e, w, s, io, REACH_TICK_MS)
+  stopped(e, io, "death")
 end)
 
 case("engine: reposition sticks again once when its stick is gone, with the kept placement", function()

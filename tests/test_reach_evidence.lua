@@ -54,6 +54,24 @@ case("reach_evidence: only my own damage packets set the swing time", function()
   eq(ev.swing[0], nil, "zero target ignored")
 end)
 
+-- The whole packet: the head, force, heading, pitch, secondary and special (1 wild rampage, 2 rampage).
+local DAMAGE_FULL = "<I2I2I1I4i4fffI1I4"
+local WILD_RAMPAGE, RAMPAGE = 1, 2
+
+local function special_damage(special)
+  return string.pack(DAMAGE_FULL, MOB, ME, DAMAGE_TYPE, SPELL_NONE, DAMAGE, 0, 0, 0, 0, special)
+end
+
+case("reach_evidence: a Rampage blow of mine is not a swing at the target", function()
+  eq(string.packsize(DAMAGE_FULL), DAMAGE_WIRE_SIZE, "the whole packet has the wire size")
+  local ev = evidence.new()
+  evidence.record_damage(ev, special_damage(RAMPAGE), ME, 1000)
+  evidence.record_damage(ev, special_damage(WILD_RAMPAGE), ME, 1100)
+  eq(ev.swing[MOB], nil, "rampage and wild rampage ignored")
+  evidence.record_damage(ev, special_damage(0), ME, 1200)
+  eq(ev.swing[MOB], 1200, "no special: a swing")
+end)
+
 case("reach_evidence: short, nil and bad packets are ignored", function()
   local ev = evidence.new()
   check(evidence.record_damage(ev, nil, ME, 1000) ~= true, "nil damage")

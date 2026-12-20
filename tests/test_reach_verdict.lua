@@ -29,14 +29,24 @@ end
 
 local CFG = { stick_distance = 0 }
 
-case("reach_verdict: a recent swing wins over any geometry", function()
+case("reach_verdict: a recent swing wins over any geometry but the sight", function()
   local ev = evidence(true)
   ev.swing[9] = NOW - 1000
   ev.told_far[9] = NOW - 500
-  eq(verdict.assess(me(), mob({ los = false }), ev, NOW, CFG, ctx()), "ok", "no sight but swinging")
   eq(verdict.assess(me(), mob({ x = 100, distance = 100 }), ev, NOW, CFG, ctx()), "ok", "far but swinging")
+  eq(verdict.assess(me(), mob({ los = true }), ev, NOW, CFG, ctx()), "ok", "in sight and swinging")
+  eq(verdict.assess(me(), mob({ los = nil }), ev, NOW, CFG, ctx({ melee = true })), "ok", "sight unknown, swinging")
   ev.swing[9] = NOW - verdict.HIT_WINDOW_MS - 1
-  eq(verdict.assess(me(), mob({ los = false }), ev, NOW, CFG, ctx()), "sight", "old swing does not count")
+  eq(verdict.assess(me(), mob({ x = 100, distance = 100 }), ev, NOW, CFG, ctx()), "far", "old swing does not count")
+end)
+
+-- Out of sight the client sends no auto attack swing, so a swing then came from the server alone (a riposte, a
+-- proc, a skill): it does not prove the mob can be hit.
+case("reach_verdict: no sight beats a recent swing", function()
+  local ev = evidence(true)
+  ev.swing[9] = NOW - 1000
+  eq(verdict.assess(me(), mob({ los = false }), ev, NOW, CFG, ctx()), "sight", "a riposte out of sight")
+  eq(verdict.assess(me(), mob({ los = false }), ev, NOW, CFG, ctx({ closing = true })), "closing", "still closing")
 end)
 
 case("reach_verdict: sight", function()

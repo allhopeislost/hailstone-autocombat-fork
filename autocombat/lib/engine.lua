@@ -57,7 +57,7 @@ function M.new()
     stick_id = 0,        -- the spawn /stick was given
     held = false,        -- Auto Combat's /stick and walk are held (/stick pause) until the cast is over
     held_at = -1e9,      -- when the hold was made
-    nav = nil,           -- what /nav was sent to ("camp", "mob", "assist")
+    nav = nil,           -- what /nav was sent to ("camp", "mob", "assist", "back": the watchdog's step back)
     nav_mob = nil,       -- the mob a "mob" walk goes to
     sat = false,         -- Auto Combat sat the player down
     stand_at = nil,      -- when a fight last sent /stand (STAND_RETRY_MS)
@@ -546,6 +546,31 @@ local function walk_to_mob(e, io, f, near)
   e.stick_id = 0
 end
 
+-- The watchdog's step back away from fight target f, to point p over the mesh. Sent once per step, like the walk
+-- round; it ends our stick too.
+local function step_back(e, io, f, p)
+  if e.nav == "back" and e.nav_mob == f.id and e.nav_point == p then return end
+  if e.nav then io.cmd('/nav stop') end
+  io.cmd(string.format('/nav locxyz %.1f %.1f %.1f', p.x, p.y, p.z))
+  e.nav, e.nav_mob, e.nav_point = "back", f.id, p
+  e.stick_id = 0
+end
+
+-- The watchdog's walk round or step back for fight target f (lib/reach.lua's walk).
+local function reach_walk(e, io, f, walk)
+  if walk.waiting then return end
+  if walk.back then
+    step_back(e, io, f, walk.back)
+  else
+    walk_to_mob(e, io, f, walk.distance)
+  end
+end
+
+-- Whether a /nav of ours is the watchdog's walk round or step back for mob f_id.
+local function reach_nav(e, f_id)
+  return (e.nav == "mob" or e.nav == "back") and e.nav_mob == f_id
+end
+
 -- The /stick command for fight target f. fix, when given, overrides the general settings for this one stick:
 -- { distance = number, behind = boolean }; a field left out keeps the setting.
 local function stick_words(s, f, fix)
@@ -578,18 +603,21 @@ end
 
 -- One watchdog tick on fight target f: lib/reach.lua decides, this carries the action out with one log line.
 local function watch_reach(e, world, s, io, f, partial, pet_hunt)
+  local hater = hater_ids(world)[f.id] == true
   local act, status = watchdog.watch(e.reach, world, s, f, { partial = partial, pet_hunt = pet_hunt,
-    standing = upright(world.me), stick_sent = e.stick_id ~= 0, walk_sent = e.nav ~= nil, forced = e.force_id == f.id,
-    hunted = f.id == e.engage_id and not hater_ids(world)[f.id], fought = fightable(e, world) })
+    standing = upright(world.me), stick_sent = e.stick_id ~= 0, walk_sent = e.nav ~= nil, hater = hater,
+    forced = e.force_id == f.id, hunted = f.id == e.engage_id and not hater, fought = fightable(e, world) })
   if status then e.status = status end
   if not act then return end
   note(e, watchdog.describe(act, f), io)
-  if act.kind == "walk_done" and e.nav == "mob" and e.nav_mob == f.id then
+  if (act.kind == "walk_done" or act.kind == "wait_follow") and reach_nav(e, f.id) then
     if world.nav_active then io.cmd('/nav stop') end -- the client may still walk it
-    e.nav = nil
+    e.nav, e.nav_point = nil, nil
   end
   if act.kind == "walk" then
     walk_to_mob(e, io, f, act.distance)
+  elseif act.kind == "back" then
+    step_back(e, io, f, act.point)
   elseif watchdog.STICKS[act.kind] then
     io.cmd(stick_words(s, f, { distance = act.distance, behind = act.behind }))
     e.stick_id = f.id
@@ -635,7 +663,7 @@ local function fight(e, world, s, io, f)
       e.nav, e.nav_mob, e.nav_near = "mob", f.id, MOB_NAV_DISTANCE
     end
   elseif walk then
-    walk_to_mob(e, io, f, walk.distance)
+    reach_walk(e, io, f, walk)
   elseif e.nav then
     io.cmd('/nav stop')
     e.nav = nil
@@ -692,8 +720,8 @@ local function fight_over(e, world, s, io)
   local fought = e.fight_id
   e.fight_id = 0
   watchdog.reset(e.reach)
-  if e.nav == "mob" and e.nav_mob == fought then
-    -- Pet hunt: still walking up to the mob that is gone now.
+  if reach_nav(e, fought) then
+    -- Pet hunt (or the watchdog): still walking up to, or stepping back from, the mob that is gone now.
     io.cmd('/nav stop')
     e.nav = nil
   end
