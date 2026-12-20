@@ -31,6 +31,28 @@ case("reach: the 3D distance adds the height gap to the flat distance", function
   eq(verdict.distance({ z = 0 }, { z = 4 }), nil, "no flat distance: none")
 end)
 
+case("reach: the step back's point lies BACK_DISTANCE straight away from the mob, at the player's height", function()
+  local ladder = require('lib.reach_ladder')
+  local p = reach.back_point({ x = 10, y = 20, z = 5 }, { x = 13, y = 24, z = -3 })
+  -- From the mob (13, 24) to the player (10, 20): (-3, -4), length 5; BACK_DISTANCE further on that line.
+  local scale = ladder.BACK_DISTANCE / 5
+  eq(p.x, 10 - 3 * scale, "x away from the mob")
+  eq(p.y, 20 - 4 * scale, "y away from the mob")
+  eq(p.z, 5, "the player's own height")
+  eq(reach.back_point({ x = 1, y = 1, z = 0 }, { x = 1, y = 1, z = 9 }), nil, "one spot on the flat: no way away")
+  eq(reach.back_point({ x = 1, y = 1, z = 0 }, { x = 1 + reach.BACK_MIN_SPLIT / 2, y = 1 }), nil, "nearly one spot")
+  eq(reach.back_point({ x = 1, y = 1 }, { x = 5, y = 1 }), nil, "no height of mine: none")
+end)
+
+case("reach: within the mob's melee reach is its melee range plus the client's pad, in 3D", function()
+  local range = verdict.MIN_MELEE_RANGE + verdict.RANGE_PAD
+  check(verdict.in_reach({ z = 0 }, { distance = range, z = 0, max_range = 0 }), "at the edge")
+  check(not verdict.in_reach({ z = 0 }, { distance = range + 1, z = 0 }), "past it")
+  check(not verdict.in_reach({ z = 0 }, { distance = 1, z = range + 1 }), "above it")
+  check(verdict.in_reach({ z = 0 }, { distance = 30, z = 0, max_range = 30 }), "a big mob reaches further")
+  check(not verdict.in_reach({}, {}), "no distance: not in reach")
+end)
+
 case("reach: the marks leave a mob for now, unless it is the only one; they expire", function()
   local st = reach.new()
   local mobs = { mob(MOB), mob(OTHER) }

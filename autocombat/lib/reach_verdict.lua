@@ -43,6 +43,12 @@ local function melee_range(f)
   return math.max(f.max_range or 0, M.MIN_MELEE_RANGE)
 end
 
+-- Whether the player stands within the mob's melee reach (3D), where the mob has no reason to move.
+function M.in_reach(me, f)
+  local d = M.distance(me, f)
+  return d ~= nil and d <= melee_range(f) + M.RANGE_PAD
+end
+
 local function stick_reach(f, cfg)
   local wanted = cfg.stick_distance or 0
   if wanted > 0 then return wanted end
