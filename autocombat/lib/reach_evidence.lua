@@ -16,6 +16,10 @@ local MESSAGE_MIN_SIZE = 4
 local MESSAGE_HEADER = "<I4"
 local DAMAGE_TYPE_OFFSET = 5 -- 1-based position of the u8 type after u16 target, u16 source
 local DAMAGE_TYPE_FORMAT = "<I1"
+-- 1-based position of the u32 special after type, spell, damage, force, heading, pitch and secondary.
+local DAMAGE_SPECIAL_OFFSET = 27
+local DAMAGE_SPECIAL_FORMAT = "<I4"
+local SPECIAL_NONE = 0 -- 1 wild rampage, 2 rampage (zone_packets.h CombatDamage)
 
 -- The OP_Damage types that prove a melee swing of mine reached the target from
 -- where I stand. Values: eq_constants.h SkillDamageTypes as listed in Hailstone
@@ -51,6 +55,8 @@ M.MELEE_TYPES = {
 --   (rof2-packets.md, the cast sequence), so neither spell_id nor the damage
 --   sign marks a nuke apart from a DoT landing; and even a true nuke proves
 --   spell range and line of sight, not melee reach.
+-- * A blow with a special (Rampage, Wild Rampage): an area attack the server
+--   rolls on every mob about, not a swing at the fight target.
 -- * Anything else, among it the environmental types 0xf3..0xfd (Hailstone
 --   docs/mechanics.md "Environmental hits") and types above 231.
 -- Assumptions, not verifiable from the client sources: stock EQEmu sends no
@@ -76,14 +82,23 @@ local function store(times, id, now)
   times[id] = now
 end
 
--- Called for every OP_Damage. Only my melee types count (M.MELEE_TYPES); hits,
--- misses and avoided blows alike. Always returns false: true would drop the
--- packet in the client.
+-- Whether an OP_Damage is a melee swing of mine at target: my melee type (M.MELEE_TYPES), no special.
+local function my_swing(data, my_id)
+  local target, source = string.unpack(DAMAGE_HEADER, data)
+  if source ~= my_id or not valid_id(target) then return nil end
+  if not M.MELEE_TYPES[string.unpack(DAMAGE_TYPE_FORMAT, data, DAMAGE_TYPE_OFFSET)] then return nil end
+  if string.unpack(DAMAGE_SPECIAL_FORMAT, data, DAMAGE_SPECIAL_OFFSET) ~= SPECIAL_NONE then return nil end
+  return target
+end
+
+-- Called for every OP_Damage. Only my melee swings count (my_swing); hits,
+-- misses and avoided blows alike. A riposte cannot be told apart here; the
+-- verdict deals with it (reach_verdict.lua, proven_hit). Always returns false:
+-- true would drop the packet in the client.
 function M.record_damage(ev, data, my_id, now)
   if type(data) ~= "string" or #data < DAMAGE_SIZE or not valid_id(my_id) then return false end
-  local target, source = string.unpack(DAMAGE_HEADER, data)
-  local kind = string.unpack(DAMAGE_TYPE_FORMAT, data, DAMAGE_TYPE_OFFSET)
-  if source == my_id and valid_id(target) and M.MELEE_TYPES[kind] then store(ev.swing, target, now) end
+  local target = my_swing(data, my_id)
+  if target then store(ev.swing, target, now) end
   return false
 end
 

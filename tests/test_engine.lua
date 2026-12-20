@@ -1428,7 +1428,8 @@ case("engine: a stick gone while the watchdog's walk round runs: the walk is not
   eq(count(io, "/face fast"), 0, "no face during the walk")
 end)
 
-case("engine: reposition, a mob round a corner: a walk round after the wait, the stick again, then closer", function()
+case("engine: reposition, a mob round a corner: a walk round after the wait, the stick again, then the other side",
+  function()
   local s, e, io, w = reach_fight(nil, { los = false })
   io.clear()
   run_for(e, w, s, io, REACH_FIRST_MS - REACH_TICK_MS)
@@ -1451,12 +1452,12 @@ case("engine: reposition, a mob round a corner: a walk round after the wait, the
   io.clear()
   run_for(e, w, s, io, REACH_TICK_MS)
   check(io.has("/cast 1"), "the rows fire again")
-  -- Still no sight: a step closer after the retry gap.
+  -- Still no sight: the other side after the retry gap, no step closer.
   io.clear()
   run_for(e, w, s, io, reach_ladder.RETRY_MS - REACH_TICK_MS)
-  eq(table.concat(sticks(io), ", "), "/stick id 9 3", "steps closer")
-  check(logged(e, "Cannot hit a gnoll (not in sight): moving closer"), "says so: " .. e.last)
-  -- Then the other side is tried, then it gives up: nothing moves any more, so no "(repositioning)".
+  eq(table.concat(sticks(io), ", "), "/stick id 9 3 behind", "the other side")
+  check(logged(e, "Cannot hit a gnoll (not in sight): trying the other side"), "says so: " .. e.last)
+  -- Then it gives up: nothing moves any more, so no "(repositioning)".
   local gave_up = run_until(e, w, s, io, REACH_LONG_MS, function() return logged(e, "giving up for now") end)
   check(gave_up, "gives up after the last rung")
   eq(e.status, "Cannot reach a gnoll", "the status after giving up")
@@ -1625,6 +1626,15 @@ case("engine: reposition, a mob on the player in reach but out of sight: a step 
   io.clear()
   run_for(e, w, s, io, REACH_TICK_MS)
   check(io.has("/cast 1"), "the rows fire again")
+end)
+
+case("engine: reposition, ripostes on a mob out of sight do not count as hitting it", function()
+  local s, e, io, w = reach_fight({ general = { reposition = true } },
+    { los = false, distance = REACH_MOB_SIDE, x = REACH_MOB_SIDE },
+    { reach = { known = true, swing = {}, told_far = {} } })
+  io.clear()
+  run_for(e, w, s, io, REACH_FIRST_MS, function(x) x.reach.swing[9] = x.now end)
+  eq(table.concat(sticks(io), ", "), REACH_BACK_NAV, "steps back all the same")
 end)
 
 case("engine: reposition, a step back the client never finishes runs out at WALK_MS and stops", function()

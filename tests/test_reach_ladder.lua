@@ -84,11 +84,13 @@ case("reach ladder: rung order per reason with RETRY_MS between rungs", function
   -- No sight: walking round is the only rung that really helps, so it comes first.
   local st = ladder.new()
   local out = run(st, "sight", 0, ROUND_END)
-  eq(kinds(out), "walk,walk_done,closer,flip,give_up", "sight order")
+  -- No step closer: it does not bring sight, and at the close distance it only costs the facing.
+  eq(kinds(out), "walk,walk_done,flip,give_up", "sight order")
   eq(out[1].at, CONFIRM, "sight walks at confirmation")
   eq(out[1].act.distance, ladder.WALK_DISTANCE, "walk distance")
   eq(out[3].at - out[2].at, ladder.RETRY_MS, "wait after the walk")
-  eq(out[4].at - out[3].at, ladder.RETRY_MS, "wait before flip")
+  eq(out[3].act.behind, true, "sight flip turns behind on")
+  eq(out[4].at - out[3].at, ladder.RETRY_MS, "wait before the give-up")
   -- Silent: one step closer, then walk round before the other side.
   st = ladder.new()
   out = run(st, "silent", 0, ROUND_END)
@@ -111,8 +113,7 @@ case("reach ladder: assist skips the flip", function()
   local st = ladder.new()
   eq(kinds(run(st, "far", 0, ROUND_END, ctx({ assist = true }))), "closer,walk,walk_done,give_up", "far in assist")
   st = ladder.new()
-  eq(kinds(run(st, "sight", 0, ROUND_END, ctx({ assist = true }))), "walk,walk_done,closer,give_up",
-    "sight in assist")
+  eq(kinds(run(st, "sight", 0, ROUND_END, ctx({ assist = true }))), "walk,walk_done,give_up", "sight in assist")
   st = ladder.new()
   eq(kinds(run(st, "silent", 0, ROUND_END, ctx({ assist = true }))), "closer,walk,walk_done,give_up",
     "silent in assist")
@@ -124,7 +125,7 @@ local BACK_ROUND_END = ROUND_END + ladder.WALK_MS + 2 * ladder.RETRY_MS
 case("reach ladder: no sight with the mob near and on the player steps back first", function()
   local st = ladder.new()
   local out = run(st, "sight", 0, BACK_ROUND_END, ctx({ back = true }))
-  eq(kinds(out), "back,walk_done,walk,walk_done,closer,flip,give_up", "sight near order")
+  eq(kinds(out), "back,walk_done,walk,walk_done,flip,give_up", "sight near order")
   eq(out[1].at, CONFIRM, "steps back at confirmation")
   eq(out[1].act.distance, ladder.BACK_DISTANCE, "back distance")
   eq(out[2].at - out[1].at, ladder.WALK_MS + ladder.RETRY_MS, "the stick after the walk and the wait to follow")
@@ -163,7 +164,7 @@ end)
 
 case("reach ladder: assist never steps back", function()
   local st = ladder.new()
-  eq(kinds(run(st, "sight", 0, ROUND_END, ctx({ assist = true, back = true }))), "walk,walk_done,closer,give_up",
+  eq(kinds(run(st, "sight", 0, ROUND_END, ctx({ assist = true, back = true }))), "walk,walk_done,give_up",
     "sight near in assist")
 end)
 
@@ -381,7 +382,7 @@ case("reach ladder: distance within stick range or unknown keeps the old order",
     eq(kinds(run(ladder.new(), "far", 0, ROUND_END, c)), "closer,flip,walk,walk_done,give_up", "far " .. label)
   end
   eq(kinds(run(ladder.new(), "sight", 0, ROUND_END, ctx({ distance = FAR_AWAY }))),
-    "walk,walk_done,closer,flip,give_up", "sight far away keeps the sight order")
+    "walk,walk_done,flip,give_up", "sight far away keeps the sight order")
   eq(kinds(run(ladder.new(), "silent", 0, ROUND_END, ctx({ distance = FAR_AWAY }))),
     "closer,walk,walk_done,flip,give_up", "silent far away keeps the silent order")
   eq(kinds(run(ladder.new(), "far", 0, ROUND_END, ctx({ distance = FAR_AWAY, assist = true }))),

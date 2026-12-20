@@ -105,9 +105,17 @@ local function reason(me, f, ev, now, cfg, ctx)
   return nil
 end
 
+-- A swing on the mob proves it can be hit, unless the mob is out of sight. The client's own melee check (CanIHit) needs
+-- the same line of sight as Spawn.LineOfSight, so with none it sends no swing of the player's auto attack at all; a
+-- swing on the mob then came from the server alone: a riposte, a proc, a skill. OP_Damage carries no mark that tells
+-- a riposte from an auto attack swing (both are the weapon's type), so the sight wins over the swings.
+local function proven_hit(f, ev, now)
+  return f.los ~= false and swung_recently(f, ev, now)
+end
+
 function M.assess(me, f, ev, now, cfg, ctx)
   cfg, ctx = cfg or {}, ctx or {}
-  if swung_recently(f, ev, now) then return "ok" end
+  if proven_hit(f, ev, now) then return "ok" end
   if not_judged(me, now, ctx) then return "ok" end
   local bad = reason(me, f, ev, now, cfg, ctx)
   if bad == nil then return "ok" end

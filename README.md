@@ -30,18 +30,18 @@ Items, Targeting (Mob Con and whitelist), Hunter, Assist, Rest, General and Log.
 **Reposition** is on the General page, under **Stay in melee range**, and is off by default. It only acts when
 **Stay in melee range (/stick)** is on; with the stick off it does nothing yet. When you fight but do not land a hit
 for a few seconds, it moves you. What it tries first depends on why you cannot hit. With the mob out of sight (a
-door or a wall in the way), it first walks round to it over the navigation mesh, then steps closer, then tries the
-other side of the mob. When that mob is already on you and within its reach (half sunk into the ground, say), it
-first steps 20 units straight back, waits a moment for the mob to follow to a better spot, and sticks to it again.
-When your swings just do not land, it steps closer, then walks round, then tries the other
-side. When the mob is too far or too high, it steps closer, then tries the other side, then walks round; a mob
-further off than `/stick` can walk in a straight line gets the walk first and then the step closer. If nothing
-helps, it gives up on that mob for a while and fights another one that is on you. With no other mob, it tries again
-later, a few times at most.
+door or a wall in the way), it first walks round to it over the navigation mesh, then tries the other side of the
+mob; a hit the server makes for you there (a riposte, a proc) does not count as reaching it. When that mob is
+already on you and within its reach (half sunk into the ground, say), it first steps 20 units straight back, waits a
+moment for the mob to follow to a better spot, and sticks to it again. When your swings just do not land, it steps
+closer, then walks round, then tries the other side. When the mob is too far or too high, it steps closer, then
+tries the other side, then walks round; a mob further off than `/stick` can walk in a straight line gets the walk
+first and then the step closer. If nothing helps, it gives up on that mob for a while and fights another one that is
+on you. With no other mob, it tries again later, a few times at most.
 It reads the swing and "too far away" packets, so it notices a mob behind a door or with a large hitbox. Manual
-Partial never moves you, and Assist never flips to the other side or steps back. Changing combat modes or turning off Reposition
-cancels pending moves and clears unreachable marks. Set how many seconds without a hit it waits, and how close
-it steps in.
+Partial never moves you, and Assist never flips to the other side or steps back. Changing combat modes or turning
+off Reposition cancels pending moves and clears unreachable marks. Set how many seconds without a hit it waits, and
+how close it steps in.
 
 ## Targeting: Mob Con and per-zone whitelist
 

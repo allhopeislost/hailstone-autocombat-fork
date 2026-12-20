@@ -18,12 +18,13 @@ M.FAR_WALK_DISTANCE = 40
 -- Verdicts that start or continue the ladder. "ok" and "closing" are not bad.
 local BAD = { far = true, height = true, sight = true, silent = true }
 
--- Rung order by reason. With no sight (a door, a wall) only walking round really helps, so it comes first.
+-- Rung order by reason. With no sight (a door, a wall) only walking round really helps, so it comes first; a step
+-- closer does not bring sight, and at the close distance it only costs the facing ("You cannot see your target").
 -- A silent fight may be the same door or just a bad spot: step closer first, then walk round before the other side.
-local SIGHT_RUNGS = { "walk", "closer", "flip" }
+local SIGHT_RUNGS = { "walk", "flip" }
 -- No sight while the mob is in melee reach and on the player: it has no reason to move, and every step toward it keeps
 -- it where it is. Stepping back makes it follow to another spot first.
-local SIGHT_NEAR_RUNGS = { "back", "walk", "closer", "flip" }
+local SIGHT_NEAR_RUNGS = { "back", "walk", "flip" }
 local SILENT_RUNGS = { "closer", "walk", "flip" }
 local OTHER_RUNGS = { "closer", "flip", "walk" }
 -- Too far (or too high) and beyond stick range: walk over the mesh first; the side does not help at that range.
