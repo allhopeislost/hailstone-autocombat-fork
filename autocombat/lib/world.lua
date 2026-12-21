@@ -36,6 +36,26 @@ local function cure_states(t, sp)
   t.cursed = sp.Cursed() ~= nil
 end
 
+-- Whether the player's own `name` buff is on a spawn whose buffs are known. Not Spawn.MyBuff: that compares the
+-- buff's caster id with the player's, and OP_TargetBuffs (EQEmu's RoF2 encode) carries only the caster's name, so
+-- on a target it never finds one. The buff list is read slot by slot, matched on the exact spell name and the
+-- caster's name (another player's buff of the same name does not count).
+local function my_buff_on(sp, name)
+  local me = mq.TLO.Me
+  local mine = {}
+  for _, n in ipairs({ me.CleanName() or "", me.Name() or "" }) do
+    if n ~= "" then mine[n:lower()] = true end
+  end
+  local want = name:lower()
+  local count = tonumber(sp.BuffCount()) or 0
+  for i = 1, count do
+    local b = sp.Buff(i)
+    local spell = b() and tostring(b()) or nil
+    if spell and spell:lower() == want and mine[(b.Caster() or ""):lower()] then return true end
+  end
+  return false
+end
+
 -- A spawn (an MQ spawn value, already known to exist) as a table.
 local function spawn_table(sp)
   local populated = sp.BuffsPopulated() == true
@@ -65,7 +85,7 @@ local function spawn_table(sp)
     t.rooted = sp.Rooted() ~= nil
     cure_states(t, sp)
     t.has_buff = function(name) return sp.Buff(name)() ~= nil end
-    t.my_buff = function(name) return sp.MyBuff(name)() ~= nil end
+    t.my_buff = function(name) return my_buff_on(sp, name) end
   end
   return t
 end
