@@ -293,15 +293,27 @@ local function attack_on(e, world, io)
   e.attack_on, e.attack_at = true, world.now
 end
 
--- A cast, an ability or an item's click on `to` (a table from the snapshot with an id). A row for someone other than the fight
--- target targets them first and the fight target again after: attack off meanwhile, so it never swings at a
--- friend.
+-- A cast, an ability or an item's click on `to` (a table from the snapshot with an id). A row for someone other than
+-- the fight target targets them first and the fight target again after: attack off meanwhile, so it never swings at a
+-- friend. Not for actions that use no selected target: Self, group buffs, PB AE, Hatelist and Pet spells cast on
+-- their own without changing the player's target.
+local function action_needs_target(meta)
+  if not meta then return true end
+  if meta.needs_target ~= nil then return meta.needs_target end
+  return not meta.self_only
+end
+
 local function fire(e, list, i, row, to, world, io, s)
   local enemy = row.target == "enemy"
   local spell = row.kind == "spell" and world.spell(row.name) or nil
   local item = row.kind == "item" and world.item(row.name) or nil
-  local self_only = (spell and spell.self_only) or (item and item.self_only)
-  local retarget = not enemy and not self_only and to.id ~= world.target_id
+  local ability = not enemy and row.kind ~= "spell" and row.kind ~= "item" and world.ability
+    and world.ability(row.kind, row.name) or nil
+  local needs_target = true
+  if spell then needs_target = action_needs_target(spell)
+  elseif item then needs_target = action_needs_target(item)
+  elseif ability then needs_target = action_needs_target(ability) end
+  local retarget = not enemy and needs_target and to.id ~= world.target_id
   local back, attack_back = world.target_id, false
   if retarget then
     if world.me.combat then

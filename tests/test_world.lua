@@ -9,6 +9,7 @@ local function value(fields, exists)
     __index = function(_, name)
       local field = fields[name]
       if type(field) == "table" then return field end
+      if type(field) == "function" then return field end
       return function() return field end
     end,
   })
@@ -39,6 +40,15 @@ local function client(spawns, xtargets, target_id, me)
   })
   mq.TLO.Me = value({ ID = 1, Name = "Tester", CleanName = "Tester", PctHPs = 100, PctMana = 100,
     PctEndurance = 100, CurrentMana = 1000, Combat = true, CombatState = "COMBAT", Pet = pet,
+    Gem = function(name)
+      return function() return state.gems and state.gems[name] or nil end
+    end,
+    SpellReady = function(name)
+      return function()
+        local sp = state.spells and state.spells[name]
+        return sp and sp.ready == true
+      end
+    end,
     Poisoned = me and me.poisoned, Diseased = me and me.diseased, Cursed = me and me.cursed,
     Class = value({ ID = me and me.class or 1 }),
     Standing = me and me.standing, Ducking = me and me.ducking, Stunned = me and me.stunned,
@@ -53,6 +63,17 @@ local function client(spawns, xtargets, target_id, me)
   mq.TLO.Target = { ID = function() return state.target_id end }
   -- A plugin's TLO (Stick, MoveUtils) from state.plugin_tlos, each lookup counted in state.tlo_reads; absent unless set.
   state.plugin_tlos, state.tlo_reads = {}, {}
+  mq.TLO.Spell = function(name)
+    local sp = state.spells and (state.spells[name] or state.spells[tostring(name)])
+    return sp and value(sp, true) or absent
+  end
+  -- AltAbility[name].Spell: an AA's cast spell, from state.alt_abilities[name] = { spell = "<spell name>" }.
+  mq.TLO.AltAbility = function(name)
+    local a = state.alt_abilities and state.alt_abilities[name]
+    if not a then return absent end
+    local sp = a.spell and state.spells and state.spells[a.spell]
+    return value({ Spell = sp and value(sp, true) or absent }, true)
+  end
   -- A client with /stick pause has Stick.Stopped (me.old_client: one without).
   local stick = {}
   if not (me and me.old_client) then stick.Stopped = false end
@@ -81,6 +102,7 @@ local function client(spawns, xtargets, target_id, me)
     player = function() return { xtarget_slots = #state.xtargets } end,
     xtarget = function(i) return state.xtargets[i] end,
   }
+  state.hs = hs
   local saved_mq, saved_hs, saved_world = package.loaded.mq, package.loaded.hailstone, package.loaded['lib.world']
   package.loaded.mq, package.loaded.hailstone, package.loaded['lib.world'] = mq, hs, nil
   local ok, world = pcall(require, 'lib.world')
@@ -323,6 +345,52 @@ case("world: the player's stance: standing, ducking, stunned and the stand state
   eq(o.standing, nil, "standing unknown")
   eq(o.stand_state, nil, "stand state unknown")
   eq(o.ducking, false, "ducking reads false")
+end)
+
+case("world: spells, clickies and abilities mark whether they use the selected target", function()
+  local state, world = client({}, {}, 0)
+  state.gems = { Self = 1, Group = 2, Single = 3, Pet = 4, Free = 5, Unknown = 6 }
+  state.spells = {
+    Self = { TargetType = "Self", Range = 0, MyCastTime = 0, Mana = 0, Beneficial = true, ready = true },
+    Group = { TargetType = "Group v2", Range = 0, MyCastTime = 0, Mana = 0, Beneficial = true, ready = true },
+    Single = { TargetType = "Single", Range = 100, MyCastTime = 1500, Mana = 10, Beneficial = true, ready = true },
+    Pet = { TargetType = "Pet", Range = 100, MyCastTime = 0, Mana = 0, Beneficial = true, ready = true },
+    Free = { TargetType = "Free Target", Range = 100, MyCastTime = 0, Mana = 0, Beneficial = false, ready = true },
+    Unknown = { Range = 0, MyCastTime = 0, Mana = 0, Beneficial = true, ready = true },
+    Click = { TargetType = "Self", Range = 0, MyCastTime = 0, Mana = 0, Beneficial = true,
+      Duration = value({ TotalSeconds = 0 }, true) },
+  }
+  state.spells[555] = state.spells.Click -- click_table looks the click spell up by id
+  state.alt_abilities = {
+    ["Blade Guardian"] = { spell = "Self" },
+    ["Empty AA"] = {}, -- found, but its cast spell is missing
+  }
+  state.hs.item = function(slot, sub)
+    if sub == nil and slot == 3 then
+      return { name = "Self Click", id = 100, icon = 1, click_spell = 555, click_cast_time = 0, click_recast = 0,
+        click_ready_in = 0, click_level = 1, req_level = 0, charges = 1, click_max_charges = 1 }
+    end
+    if sub == nil and slot == 4 then
+      return { name = "Unknown Click", id = 101, icon = 1, click_spell = 999, click_cast_time = 0, click_recast = 0,
+        click_ready_in = 0, click_level = 1, req_level = 0, charges = 1, click_max_charges = 1 }
+    end
+  end
+  local w = world.read(settings.defaults())
+  eq(w.spell("Self").needs_target, false, "Self needs no selected target")
+  eq(w.spell("Group").needs_target, false, "Group v2 needs no selected target")
+  eq(w.spell("Single").needs_target, true, "Single needs the selected target")
+  eq(w.spell("Pet").needs_target, false, "Pet picks the pet")
+  eq(w.spell("Free").needs_target, true, "Free Target keeps the safe switch")
+  eq(w.spell("Unknown").needs_target, true, "missing TargetType keeps the safe switch")
+  local aa = w.ability("aa", "Blade Guardian")
+  eq(aa and aa.target_type, "Self", "AA's cast spell type")
+  eq(aa and aa.needs_target, false, "Blade Guardian needs no selected target")
+  eq(w.ability("aa", "Empty AA"), nil, "AA without a cast spell has no metadata")
+  eq(w.ability("aa", "Missing"), nil, "unknown AA has no metadata")
+  local clicks = world.clickies()
+  eq(#clicks, 2, "the two carried click items")
+  eq(clicks[1].needs_target, false, "Self click item needs no selected target")
+  eq(clicks[2].needs_target, nil, "unknown click spell keeps the safe switch")
 end)
 
 case("world and engine: a ducked player gets /stand and no /attack on", function()
