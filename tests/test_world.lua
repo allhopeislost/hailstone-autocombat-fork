@@ -17,8 +17,26 @@ end
 local function client(spawns, xtargets, target_id, me)
   local state = { spawns = spawns, xtargets = xtargets or {}, target_id = target_id or 0, now = 100000 }
   local absent = value({}, false)
+  -- s.buff_list = { { "Spell", "Caster" }, ... }: the target's buffs as OP_TargetBuffs gives them (a caster name, no
+  -- caster id, so the client's MyBuff finds none of them).
+  local function buff_fields(s)
+    local list = s.buff_list or {}
+    local buff = setmetatable({}, { __call = function(_, i)
+      local b = list[i]
+      return setmetatable({}, {
+        __call = function() return b and b[1] or nil end,
+        __index = function(_, name) return function() return name == "Caster" and b and b[2] or nil end end,
+      })
+    end })
+    local absent_buff = setmetatable({}, { __call = function() return nil end,
+      __index = function() return function() return nil end end })
+    return #list, buff, absent_buff
+  end
   local function spawn(s)
-    return value({ ID = s.id, Name = s.name or ("mob" .. s.id), CleanName = s.name or ("mob" .. s.id),
+    local count, buff, my_buff = buff_fields(s)
+    return value({ BuffCount = count, Buff = buff,
+      MyBuff = setmetatable({}, { __call = function() return my_buff end }), -- never finds one
+      ID = s.id, Name = s.name or ("mob" .. s.id), CleanName = s.name or ("mob" .. s.id),
       Type = s.kind or "NPC", PctHPs = s.hp, Dead = s.dead == true, Distance = s.distance or 10,
       Distance3D = s.distance or 10, Level = 10, Class = value({ ID = s.class or 1 }), ConColor = "WHITE", X = s.x or 0, Y = s.y or 0, Z = s.z or 0,
       Surname = s.surname, BodyType = s.body or 1, Targetable = s.targetable ~= false,
@@ -222,6 +240,19 @@ case("world: poisoned, diseased and cursed from the client's spawn members, unkn
   eq(w.target.diseased, true, "target diseased")
   eq(w.target.poisoned, false, "target not poisoned")
   eq(w.spawn(11).poisoned, nil, "unknown without its buffs")
+end)
+
+case("world: my debuff on the target is found by its caster's name, not by Spawn.MyBuff", function()
+  -- OP_TargetBuffs carries the caster's name only: the client's MyBuff never finds the player's own debuff there.
+  local _, world = client({
+    { id = 10, buffs = true, buff_list = { { "Splurt", "Other" }, { "Splurt", "tester" }, { "Venom of the Snake", "Other" } } },
+  }, {}, 10)
+  local t = world.read(settings.defaults()).target
+  eq(t.my_buff("Splurt"), true, "mine, among another's of the same name (the caster's name case aside)")
+  eq(t.my_buff("splurt"), true, "the spell name case aside")
+  eq(t.my_buff("Venom of the Snake"), false, "another player's is not mine")
+  eq(t.my_buff("Imprecation"), false, "not on it")
+  eq(t.my_buff("Splur"), false, "only the exact name")
 end)
 
 case("world: a client with /stick pause can hold; a bard is known", function()
