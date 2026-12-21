@@ -12,6 +12,16 @@ local CONS = { GREY = "grey", GREEN = "green", ["LIGHT BLUE"] = "lightblue", BLU
 
 local BARD = 8 -- the class id: a bard sings on the move
 
+-- Whether a spell slows attack speed (Spell.SlowPct, Hailstone's view of SPA 11 below 100% at the player's level).
+-- Older clients without SlowPct give nil, which counts as not slowing.
+local function slows_spell(sp)
+  if not sp then return false end
+  local ok, value = pcall(function() return sp.SlowPct() end)
+  return ok and (tonumber(value) or 0) > 0
+end
+
+function M.spell_slows(sp) return slows_spell(sp) end
+
 local function pct(v) return tonumber(v) or 100 end
 
 -- Someone's pet, a swarm pet among them. A swarm pet (an animated corpse, a necromancer's skeletons, a wizard's
@@ -221,7 +231,8 @@ local function click_table(it, slot, sub)
     req_level = tonumber(it.req_level) or 0, charges = tonumber(it.charges) or 0,
     max_charges = tonumber(it.click_max_charges) or -1,
     range = known and tonumber(sp.Range()) or 0, self_only = known and sp.TargetType() == "Self",
-    beneficial = known and sp.Beneficial() == true, target_type = known and (sp.TargetType() or "") or "",
+    beneficial = known and sp.Beneficial() == true, slow = known and slows_spell(sp) or false,
+    target_type = known and (sp.TargetType() or "") or "",
     duration = known and tonumber(sp.Duration.TotalSeconds()) or 0, ae_range = known and tonumber(sp.AERange()) or 0,
   }
 end
@@ -291,7 +302,7 @@ local function stick_table()
 end
 
 -- The snapshot. `settings` (repaired) says which assist; `allowed` which modes the server lets run.
-function M.read(settings, allowed, faction_lookup)
+function M.read(settings, allowed, faction_lookup, slow_lookup)
   local now = mq.gettime()
   local w = { now = now, allowed = allowed or {} }
   w.in_game = mq.TLO.EverQuest.GameState() == "INGAME" and mq.TLO.Me() ~= nil
@@ -330,6 +341,10 @@ function M.read(settings, allowed, faction_lookup)
     return faction_lookup and faction_lookup(id, w.zone, w.now, name) or nil
   end
 
+  function w.mob_slow(id, name)
+    return slow_lookup and slow_lookup(id, w.zone, w.now, name) or nil
+  end
+
   local spawns = {}
   function w.spawn(id)
     if spawns[id] == nil then spawns[id] = spawn_by_id(id) or false end
@@ -354,6 +369,7 @@ function M.read(settings, allowed, faction_lookup)
       cast_time = tonumber(sp.MyCastTime()) or 0,
       mana = tonumber(sp.Mana()) or 0,
       self_only = sp.TargetType() == "Self",
+      slow = slows_spell(sp),
     }
     spells[name] = t
     return t
@@ -364,6 +380,48 @@ function M.read(settings, allowed, faction_lookup)
   function w.item(name)
     if items[name] == nil then items[name] = find_item(name, now) or false end
     return items[name] or nil
+  end
+
+  -- An ability's cast spell (AA's AltAbility.Spell, or the spell of that name for a discipline or skill), with
+  -- whether it slows. nil when the client does not know it.
+  local abilities = {}
+  function w.ability(kind, name)
+    local key = tostring(kind) .. ":" .. tostring(name)
+    if abilities[key] ~= nil then return abilities[key] or nil end
+    local sp
+    if kind == "aa" then
+      local aa = mq.TLO.AltAbility and mq.TLO.AltAbility(name)
+      if not (aa and aa()) then
+        abilities[key] = false
+        return nil
+      end
+      sp = aa.Spell
+    else
+      local s = mq.TLO.Spell(name)
+      if s and s() then sp = s end
+    end
+    if not sp or not sp() then
+      abilities[key] = false
+      return nil
+    end
+    local t = { slow = slows_spell(sp) }
+    abilities[key] = t
+    return t
+  end
+
+  -- Whether a row's action slows the target's attack speed. Any row kind is checked: spells, item click spells and
+  -- abilities (an AA's or discipline's cast spell).
+  function w.slows(row)
+    if row.kind == "spell" then
+      local s = w.spell(row.name)
+      return s ~= nil and s.slow == true
+    end
+    if row.kind == "item" then
+      local it = w.item(row.name)
+      return it ~= nil and it.slow == true
+    end
+    local a = w.ability(row.kind, row.name)
+    return a ~= nil and a.slow == true
   end
 
   function w.ready(row)

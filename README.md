@@ -60,7 +60,9 @@ are temporarily skipped rather than treating an unknown faction as allowed. The 
 Scowling, Threateningly, Dubious and Apprehensive, as the server sends them (earlier versions read them the
 other way round).
 Three additional Triune con-immunity notices (charm, mez and slow immunity) are suppressed only during a
-six-second window following an Autocombat-issued request. Their exact raw text is checked across incoming zone
+six-second window following an Autocombat-issued request. A slow-immunity notice in that window also marks the
+mob slow-immune when it belongs to that request (see "Slow spells and slow immunity" under The Spells and
+Abilities pages). Their exact raw text is checked across incoming zone
 packet types, since Triune can use different chat packets and target IDs. Other chat and manual `/consider`
 outside this window are unaffected; identical immunity notices from a manual `/consider` issued during the window
 cannot be distinguished reliably and may also be suppressed.
@@ -178,6 +180,8 @@ server sends the target's buffs, it goes again as soon as yours is off the mob (
 after the cast at the soonest, and at most three times per mob within the recast (a mob it never stays on); when
 it does not, it waits the recast instead. This holds for any row like that whose condition names its own spell (an
 item: its click spell).
+
+**Slow spells and slow immunity.** A row whose action lowers the target's attack speed is a slow row: a spell, an item's click spell or an ability's cast spell with `Spell.SlowPct` above zero. Its tile shows a **Slow** badge and the selected row's card says **Slow spell**. When the server answers one of our slow casts with "Your target is immune to changes in its attack speed." (OP_SimpleMessage, eqstr 242), that mob is marked slow-immune for as long as it lives: its slow rows show **slow immune** and do not fire, while its other rows and every other mob go on. Only a message inside the cast's cast time plus five seconds counts for a pending slow cast; a message with no matching cast, or one that could belong to two different mobs, marks nothing. On Project Triune the consider notice "This being moves with supernatural grace that defies any attempt to hinder its speed!" marks the mob before the first slow when Auto Combat's own silent consider (the Mob Con filter) receives it; a manual `/consider` does not mark. Other servers do not tell slow immunity before a slow is tried. The mark is cleared when the mob dies or leaves, when its spawn number is reused for another name, and on a zone change (some quests turn slow immunity on and off). This needs a client with `Spell.SlowPct`; an older one treats every row as non-slow. Without the `packets` permission the message is not seen and slow rows keep firing.
 
 **Import from Autoskill** on the Abilities page copies the Ability Book's autoskill list, with its conditions.
 While Auto Combat runs, autoskill waits; the Ability Book's autoskill button shows "On (held)" during that time.
@@ -310,7 +314,8 @@ health falls below the mark you set on the Rest page, or when the server does no
 Auto Combat is an ordinary player script, so your `hailstone.cfg` decides whether it runs at all
 (`[scripts] player = on` and the capabilities in `player_caps`). It needs `read`, `commands` (for its `/autocombat`
 command and `/pet`), `target`, `actions`, `move` and `ui`, and `packets` for the Mob Con faction filter (without
-it, Hunter skips every mob whose standing it would have to ask for while any standing is unticked). `chat` is only
+it, Hunter skips every mob whose standing it would have to ask for while any standing is unticked) and for the
+slow-immunity message. On Project Triune the slow-immunity consider notice also needs `packets`. `chat` is only
 needed on Project Triune, for its pet orders (`/say #petcmd attack all` and `/say #petcmd backoff all`); on every
 other server the pet is sent with `/pet attack` and the add-on never speaks, so `chat` can stay off there.
 

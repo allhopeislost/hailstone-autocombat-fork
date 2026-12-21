@@ -1,4 +1,6 @@
+local reach_evidence = require('lib/reach_evidence')
 local engine = require('lib.engine')
+local rules = require('lib.rules')
 local settings = require('lib.settings')
 local fake = require('fake')
 
@@ -2348,4 +2350,164 @@ case("engine: switching to Manual Partial stops a successful reposition without 
   check(io.has("/stick off"), "stopped the closer stick")
   eq(e.stick_id, 0, "no new stick")
   check_reach_clean(e, "Partial")
+end)
+
+local function slow_packet(id)
+  return string.pack("<I4I4I4", id or 242, 0, 0)
+end
+
+local function slow_world(mob, opts)
+  opts = opts or {}
+  local w = fake.world({ haters = { mob }, target = mob, me = { combat = true }, now = opts.now or 100000,
+    zone = opts.zone or "testzone",
+    spells = { Slow = { gem = 1, ready = true, range = 200, cast_time = opts.cast_ms or 2000, slow = true },
+      Nuke = { gem = 2, ready = true, range = 200, slow = false } } })
+  return w
+end
+
+case("engine: a slow cast's immunity message marks the target, notes once, and skips slow rows", function()
+  local s, e, io = setup({ spells = {
+    { name = "Slow", target = "enemy", phase = "combat", recast = 30 },
+    { name = "Nuke", target = "enemy", phase = "combat" },
+  } })
+  local mob = fake.spawn({ id = 9, name = "a boss" })
+  local w = slow_world(mob)
+  engine.tick(e, w, s, io)
+  check(io.has("/cast 1"), "slow cast goes")
+  eq(#e.slow_casts, 1, "pending slow cast kept")
+  eq(e.slow_casts[1].id, 9, "for the target")
+  -- Before the cast time, less the slack, a 242 message is not for this cast.
+  check(engine.read_slow_packet(e, reach_evidence.MESSAGE_OPCODE, slow_packet(), 101000), "packet recognized")
+  w.now = 101100
+  engine.tick(e, w, s, io)
+  eq(e.memory.slow_immune[9], nil, "too-early message does not mark")
+  -- After the cast time it marks 9 and the slow row is blocked, while the nuke still fires.
+  check(engine.read_slow_packet(e, reach_evidence.MESSAGE_OPCODE, slow_packet(), 101600), "second message")
+  w.now = 101700
+  io.clear()
+  engine.tick(e, w, s, io)
+  check(e.memory.slow_immune[9] ~= nil, "target marked slow immune")
+  eq(rules.blocker("spells", 1, s.spells[1], w, e.memory), "slow immune", "slow row blocked")
+  check(not io.has("/cast 1"), "slow not cast")
+  check(io.has("/cast 2"), "nuke cast instead")
+  local said = 0
+  for _, l in ipairs(e.log) do
+    if l:find("a boss is immune to slow", 1, true) then said = said + 1 end
+  end
+  eq(said, 1, "noted once")
+  -- A second message without a pending cast changes nothing.
+  check(engine.read_slow_packet(e, reach_evidence.MESSAGE_OPCODE, slow_packet(), 101800), "late duplicate")
+  w.now = 102500
+  engine.tick(e, w, s, io)
+  said = 0
+  for _, l in ipairs(e.log) do
+    if l:find("a boss is immune to slow", 1, true) then said = said + 1 end
+  end
+  eq(said, 1, "still noted once")
+end)
+
+case("engine: wrong or stale immunity messages are ignored; two targets are ambiguous", function()
+  -- Wrong string id is not recognized.
+  local s, e, io = setup({ spells = { { name = "Slow", target = "enemy", phase = "combat", recast = 30 } } })
+  local mob = fake.spawn({ id = 9, name = "a boss" })
+  local w = slow_world(mob, { cast_ms = 0 })
+  engine.tick(e, w, s, io)
+  check(not engine.read_slow_packet(e, reach_evidence.MESSAGE_OPCODE, slow_packet(241), 100100), "241 ignored")
+  w.now = 100200
+  engine.tick(e, w, s, io)
+  eq(e.memory.slow_immune[9], nil, "wrong id does not mark")
+
+  -- Expired pending cast: message after the window does not mark.
+  local s2, e2, io2 = setup({ spells = { { name = "Slow", target = "enemy", phase = "combat", recast = 30 } } })
+  local w2 = slow_world(mob, { cast_ms = 0 })
+  engine.tick(e2, w2, s2, io2)
+  check(engine.read_slow_packet(e2, reach_evidence.MESSAGE_OPCODE, slow_packet(), 105100), "expired message")
+  w2.now = 105200
+  engine.tick(e2, w2, s2, io2)
+  eq(e2.memory.slow_immune[9], nil, "expired cast not marked")
+
+  -- Two slow casts on different targets still inside the window: ambiguous, mark nothing.
+  local s3, e3, io3 = setup({ spells = { { name = "Slow", target = "enemy", phase = "combat" } } })
+  local a = fake.spawn({ id = 9, name = "mob a" })
+  local b = fake.spawn({ id = 10, name = "mob b" })
+  local wa = fake.world({ haters = { a }, target = a, me = { combat = true }, now = 100000,
+    spells = { Slow = { gem = 1, ready = true, range = 200, cast_time = 0, slow = true } } })
+  engine.tick(e3, wa, s3, io3)
+  eq(#e3.slow_casts, 1, "cast on a")
+  local wb = fake.world({ haters = { b }, target = b, me = { combat = true }, now = 100500,
+    spells = { Slow = { gem = 1, ready = true, range = 200, cast_time = 0, slow = true } } })
+  engine.tick(e3, wb, s3, io3)
+  eq(#e3.slow_casts, 2, "cast on b while a still pending")
+  check(engine.read_slow_packet(e3, reach_evidence.MESSAGE_OPCODE, slow_packet(), 100600), "ambiguous message")
+  wb.now = 100700
+  engine.tick(e3, wb, s3, io3)
+  eq(e3.memory.slow_immune[9], nil, "a not marked")
+  eq(e3.memory.slow_immune[10], nil, "b not marked")
+end)
+
+case("engine: consider precheck skips slow from the first cast; dead, renamed, gone or zone-changed marks clear", function()
+  local s, e, io = setup({ spells = {
+    { name = "Slow", target = "enemy", phase = "combat" },
+    { name = "Nuke", target = "enemy", phase = "combat" },
+  } })
+  local mob = fake.spawn({ id = 9, name = "a boss" })
+  local function at(now, opts)
+    opts = opts or {}
+    local w = slow_world(mob, opts)
+    w.now = now
+    w.mob_slow = opts.mob_slow
+    return w
+  end
+  local w = at(100000, { mob_slow = function(id, name) return id == 9 and name == "a boss" end })
+  engine.tick(e, w, s, io)
+  check(e.memory.slow_immune[9] ~= nil, "precheck marked target")
+  check(not io.has("/cast 1"), "slow skipped on first tick")
+  check(io.has("/cast 2"), "other row fires")
+  local said = 0
+  for _, l in ipairs(e.log) do
+    if l:find("a boss is immune to slow", 1, true) then said = said + 1 end
+  end
+  eq(said, 1, "noted once")
+  w = at(100600, { mob_slow = function() return true end })
+  engine.tick(e, w, s, io)
+  said = 0
+  for _, l in ipairs(e.log) do
+    if l:find("a boss is immune to slow", 1, true) then said = said + 1 end
+  end
+  eq(said, 1, "still noted once")
+  -- Same id, another name: old mark cleared by liveness check.
+  local other = fake.spawn({ id = 9, name = "another mob" })
+  local w2 = slow_world(other)
+  w2.now = 100700
+  engine.tick(e, w2, s, io)
+  eq(e.memory.slow_immune[9], nil, "renamed spawn clears mark")
+  -- Re-mark then zone change clears it.
+  local w3 = at(100800, { mob_slow = function() return true end })
+  engine.tick(e, w3, s, io)
+  check(e.memory.slow_immune[9] ~= nil, "marked again")
+  local w4 = at(100900, { zone = "otherzone" })
+  engine.tick(e, w4, s, io)
+  eq(e.memory.slow_immune[9], nil, "zone change clears mark")
+  -- Gone spawn clears too.
+  local w5 = at(101000, { mob_slow = function() return true end })
+  engine.tick(e, w5, s, io)
+  check(e.memory.slow_immune[9] ~= nil, "marked before despawn")
+  local w6 = fake.world({ now = 101100, spells = {} })
+  engine.tick(e, w6, s, io)
+  eq(e.memory.slow_immune[9], nil, "despawned mob clears mark")
+end)
+
+case("engine: pause clears a pending slow cast; an immunity message after resume marks nothing", function()
+  local s, e, io = setup({ spells = { { name = "Slow", target = "enemy", phase = "combat", recast = 30 } } })
+  local mob = fake.spawn({ id = 9, name = "a boss" })
+  local w = slow_world(mob, { cast_ms = 0 })
+  engine.tick(e, w, s, io)
+  eq(#e.slow_casts, 1, "cast pending")
+  engine.pause(e, io)
+  eq(#e.slow_casts, 0, "pause drops pending")
+  engine.start(e, io)
+  check(engine.read_slow_packet(e, reach_evidence.MESSAGE_OPCODE, slow_packet(), 100600), "message recorded")
+  w.now = 100700
+  engine.tick(e, w, s, io)
+  eq(e.memory.slow_immune[9], nil, "no pending cast, no mark")
 end)

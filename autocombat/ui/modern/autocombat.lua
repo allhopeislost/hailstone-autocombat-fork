@@ -1,6 +1,6 @@
 -- Auto Combat's windows for the Modern pack. The script (../../init.lua) keeps the settings and runs the fight; these
 -- show its state and edit the settings through the script's functions (hs.Plugin("autocombat"): state, settings,
--- set, set_rows, set_ignore, whitelist, command, catalog, row_for_spell, clickies, row_for_item, profiles, profile, characters, copy_from).
+-- set, set_rows, set_ignore, whitelist, command, catalog, row_for_spell, clickies, slow, row_for_item, profiles, profile, characters, copy_from).
 --   The compact window (opens with the script; /autocombat, or the EQ menu's Plugins > Auto Combat): the mode (Manual,
 --           Hunter, Assist; one the server turned off is greyed) and Manual's style (Full, Partial), Start / Pause,
 --           what it is doing and the last thing it did. Its gear opens the settings.
@@ -218,6 +218,20 @@ local function entryOf(list, r)
   if list == "spells" then return book.byName[lower(r.name)] end
   if list == "items" then return book.itemByName[lower(r.name)] end
   return book.byKey[(r.kind or "") .. ":" .. lower(r.name)]
+end
+
+-- Whether the script recognizes a row as a slow spell (cached by its kind and name).
+local slowCache = {}
+local function isSlow(list, r)
+  local kind = r.kind or (list == "spells" and "spell" or "item")
+  local key = kind .. ":" .. lower(r.name)
+  local v = slowCache[key]
+  if v == nil then
+    if not live.P or not live.P.slow then return false end
+    v = live.P.slow(kind, r.name) == true
+    slowCache[key] = v
+  end
+  return v
 end
 
 -- Seconds as "2.5s", "12s", "1m 30s"; 0 or less as "-".
@@ -507,7 +521,10 @@ local function rotation(list, rows, w, h, s)
       flame(swx0 - 14 * s, ty + 17 * s, 13 * s, BURN, lit * dim)
       nameEnd = swx0 - 26 * s
     end
-    T.Text(nx, ty + 7 * s, T.Fit(r.name, nameEnd - nx, T.font.normal), C.text, T.font.normal, nil, dim)
+    local slow = e and isSlow(list, r)
+    local slowW = slow and 42 * s or 0
+    T.Text(nx, ty + 7 * s, T.Fit(r.name, nameEnd - nx - slowW, T.font.normal), C.text, T.font.normal, nil, dim)
+    if slow then pill(nameEnd, ty + 6 * s, "Slow", C.accent, s, dim) end
     switch(swx0, swy0, swx1, swy1, r.enabled, swHover, s, alpha)
     -- what it is doing now, at the right of the second line
     local ly = ty + 9 * s + hn
@@ -795,6 +812,7 @@ local function details(list, rows, x, y, w, h, s)
     return
   end
   local e = entryOf(list, r)
+  local slow = isSlow(list, r)
   -- the card
   local cardH = 118 * s
   ui.DrawRectFilled(px, py, px + cw, py + cardH, C.ink[1], C.ink[2], C.ink[3], 0.04, 8 * s)
@@ -842,6 +860,7 @@ local function details(list, rows, x, y, w, h, s)
     sub = e and ((KINDS[e.kind] or e.kind) .. ((e.level or 0) > 0 and (DOT .. "level " .. e.level) or ""))
       or "Not in your Ability Book"
   end
+  if slow then sub = sub .. DOT .. "Slow spell" end
   T.Text(nx, py + 14 * s + hl, T.Fit(sub, room, T.font.small), (e and (list ~= "spells" or e.gem)) and C.muted or C.danger,
     T.font.small)
   local tiles

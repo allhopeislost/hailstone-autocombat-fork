@@ -9,6 +9,7 @@ local function value(fields, exists)
     __index = function(_, name)
       local field = fields[name]
       if type(field) == "table" then return field end
+      if type(field) == "function" then return field end
       return function() return field end
     end,
   })
@@ -39,6 +40,15 @@ local function client(spawns, xtargets, target_id, me)
   })
   mq.TLO.Me = value({ ID = 1, Name = "Tester", CleanName = "Tester", PctHPs = 100, PctMana = 100,
     PctEndurance = 100, CurrentMana = 1000, Combat = true, CombatState = "COMBAT", Pet = pet,
+    Gem = function(name)
+      return function() return state.gems and state.gems[name] or nil end
+    end,
+    SpellReady = function(name)
+      return function()
+        local sp = state.spells and state.spells[name]
+        return sp and sp.ready == true
+      end
+    end,
     Poisoned = me and me.poisoned, Diseased = me and me.diseased, Cursed = me and me.cursed,
     Class = value({ ID = me and me.class or 1 }),
     Standing = me and me.standing, Ducking = me and me.ducking, Stunned = me and me.stunned,
@@ -53,6 +63,17 @@ local function client(spawns, xtargets, target_id, me)
   mq.TLO.Target = { ID = function() return state.target_id end }
   -- A plugin's TLO (Stick, MoveUtils) from state.plugin_tlos, each lookup counted in state.tlo_reads; absent unless set.
   state.plugin_tlos, state.tlo_reads = {}, {}
+  mq.TLO.Spell = function(name)
+    local sp = state.spells and (state.spells[name] or state.spells[tostring(name)])
+    return sp and value(sp, true) or absent
+  end
+  -- AltAbility[name].Spell: an AA's cast spell, from state.alt_abilities[name] = { spell = "<spell name>" }.
+  mq.TLO.AltAbility = function(name)
+    local a = state.alt_abilities and state.alt_abilities[name]
+    if not a then return absent end
+    local sp = a.spell and state.spells and state.spells[a.spell]
+    return value({ Spell = sp and value(sp, true) or absent }, true)
+  end
   -- A client with /stick pause has Stick.Stopped (me.old_client: one without).
   local stick = {}
   if not (me and me.old_client) then stick.Stopped = false end
@@ -81,6 +102,7 @@ local function client(spawns, xtargets, target_id, me)
     player = function() return { xtarget_slots = #state.xtargets } end,
     xtarget = function(i) return state.xtargets[i] end,
   }
+  state.hs = hs
   local saved_mq, saved_hs, saved_world = package.loaded.mq, package.loaded.hailstone, package.loaded['lib.world']
   package.loaded.mq, package.loaded.hailstone, package.loaded['lib.world'] = mq, hs, nil
   local ok, world = pcall(require, 'lib.world')
@@ -323,6 +345,53 @@ case("world: the player's stance: standing, ducking, stunned and the stand state
   eq(o.standing, nil, "standing unknown")
   eq(o.stand_state, nil, "stand state unknown")
   eq(o.ducking, false, "ducking reads false")
+end)
+
+case("world: spells, clickies and abilities mark whether they slow", function()
+  local state, world = client({}, {}, 0)
+  state.gems = { Slow = 1, Single = 2 }
+  state.spells = {
+    Single = { TargetType = "Single", Range = 100, MyCastTime = 1500, Mana = 10, Beneficial = true, ready = true,
+      SlowPct = 0 },
+    Slow = { TargetType = "Single", Range = 200, MyCastTime = 2500, Mana = 40, Beneficial = false, ready = true,
+      SlowPct = 55 },
+    Unknown = { Range = 0, MyCastTime = 0, Mana = 0, Beneficial = true, ready = true },
+  }
+  state.spells[556] = { TargetType = "Single", Range = 200, MyCastTime = 0, Mana = 0, Beneficial = false,
+    SlowPct = 35, Duration = value({ TotalSeconds = 0 }, true) } -- a slow clicky, by its click spell id
+  state.alt_abilities = { ["Slow AA"] = { spell = "Slow" }, ["Plain AA"] = { spell = "Single" } }
+  state.hs.item = function(slot, sub)
+    if sub == nil and slot == 5 then
+      return { name = "Slow Click", id = 102, icon = 1, click_spell = 556, click_cast_time = 0, click_recast = 0,
+        click_ready_in = 0, click_level = 1, req_level = 0, charges = 1, click_max_charges = 1 }
+    end
+  end
+  local w = world.read(settings.defaults())
+  local clicks = world.clickies()
+  eq(#clicks, 1, "the carried click item")
+  eq(clicks[1].slow, true, "slow clicky reads SlowPct from its click spell")
+  eq(w.spell("Slow").slow, true, "slow spell marked")
+  eq(w.spell("Single").slow, false, "non-slow spell marked false")
+  eq(w.spell("Unknown").slow, false, "missing SlowPct (older client) reads as not slowing")
+  eq(w.ability("aa", "Slow AA").slow, true, "slow AA's cast spell marked")
+  eq(w.ability("aa", "Plain AA").slow, false, "non-slow AA's cast spell marked false")
+  eq(w.slows({ kind = "spell", name = "Slow" }), true, "spell row slows")
+  eq(w.slows({ kind = "spell", name = "Single" }), false, "damage spell row does not slow")
+  eq(w.slows({ kind = "item", name = "Slow Click" }), true, "item row slows")
+  eq(w.slows({ kind = "aa", name = "Slow AA" }), true, "AA row slows")
+end)
+
+case("world: mob_slow lookup is scoped by zone and name", function()
+  local state, world = client({}, {}, 0)
+  local calls = 0
+  local w = world.read(settings.defaults(), {}, nil, function(id, zone, now, name)
+    calls = calls + 1
+    return id == 9 and zone == "testzone" and name == "a slow mob"
+  end)
+  eq(w.mob_slow(9, "a slow mob"), true, "lookup receives zone, time and name")
+  check(not w.mob_slow(9, "another mob"), "wrong name false")
+  check(not w.mob_slow(8, "a slow mob"), "wrong id false")
+  eq(calls, 3, "lookup asked each time")
 end)
 
 case("world and engine: a ducked player gets /stand and no /attack on", function()
