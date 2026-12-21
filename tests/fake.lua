@@ -49,7 +49,7 @@ function M.world(opts)
     haters = haters,
     target = opts.target,
     target_id = opts.target and opts.target.id or 0,
-    pet = opts.pet, group = opts.group, assist = opts.assist,
+    pet = opts.pet, pets = opts.pets, group = opts.group, assist = opts.assist,
     nav_active = opts.nav_active or false,
     stick = opts.stick, move_stuck = opts.move_stuck,
     reach = opts.reach,
@@ -92,6 +92,7 @@ function M.io()
     io.pet_attacks = io.pet_attacks + 1
     io.lines[#io.lines + 1] = '/pet attack'
   end
+  io.pet_group = function() return false end
   io.consider = function(id, name)
     io.considered = { id = id, name = name }
     return true -- silent packet request; no /consider or /target chat commands

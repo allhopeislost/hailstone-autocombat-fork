@@ -16,7 +16,8 @@ local function value(fields, exists)
 end
 
 local function client(spawns, xtargets, target_id, me)
-  local state = { spawns = spawns, xtargets = xtargets or {}, target_id = target_id or 0, now = 100000 }
+  local state = { spawns = spawns, xtargets = xtargets or {}, target_id = target_id or 0, now = 100000,
+    zone = "testzone", me_id = 1 }
   local absent = value({}, false)
   -- s.buff_list = { { "Spell", "Caster" }, ... }: the target's buffs as OP_TargetBuffs gives them (a caster name, no
   -- caster id, so the client's MyBuff finds none of them).
@@ -56,7 +57,7 @@ local function client(spawns, xtargets, target_id, me)
       return function() return nil end
     end,
   })
-  mq.TLO.Me = value({ ID = 1, Name = "Tester", CleanName = "Tester", PctHPs = 100, PctMana = 100,
+  mq.TLO.Me = value({ ID = function() return state.me_id end, Name = "Tester", CleanName = "Tester", PctHPs = 100, PctMana = 100,
     PctEndurance = 100, CurrentMana = 1000, Combat = true, CombatState = "COMBAT", Pet = pet,
     Gem = function(name)
       return function() return state.gems and state.gems[name] or nil end
@@ -77,7 +78,7 @@ local function client(spawns, xtargets, target_id, me)
   mq.TLO.Group = value({ Members = 0, MainAssist = absent })
   mq.TLO.Navigation = value({ Active = false, MeshLoaded = true, MeshComplete = true, TilesBuilt = 1, TilesTotal = 1 })
   mq.TLO.Navigation.PathLength = function() return function() return 100 end end
-  mq.TLO.Zone = value({ ShortName = "testzone" })
+  mq.TLO.Zone = value({ ShortName = function() return state.zone end })
   mq.TLO.Target = { ID = function() return state.target_id end }
   -- A plugin's TLO (Stick, MoveUtils) from state.plugin_tlos, each lookup counted in state.tlo_reads; absent unless set.
   state.plugin_tlos, state.tlo_reads = {}, {}
@@ -376,6 +377,77 @@ case("world: the player's stance: standing, ducking, stunned and the stand state
   eq(o.standing, nil, "standing unknown")
   eq(o.stand_state, nil, "stand state unknown")
   eq(o.ducking, false, "ducking reads false")
+end)
+
+case("world: own pets are read from hs.spawns, excluding self, others, mercenaries, corpses and dead pets", function()
+  local state, world = client({
+    { id = 50, hp = 100, kind = "Pet" }, { id = 51, hp = 100, kind = "Pet" }, { id = 52, hp = 100, kind = "Pet" },
+    { id = 53, hp = 100, kind = "Pet" }, { id = 54, hp = 100, kind = "Pet" }, { id = 55, hp = 100, kind = "Pet" },
+    { id = 56, hp = 100, kind = "Pet", dead = true },
+  }, {}, 9)
+  state.pet = { id = 50, combat = true, target = 9 }
+  state.hs.spawns = function() return {
+    { id = 52, owner = 1 }, { id = 50, owner = 1 }, { id = 51, owner = 1 }, { id = 1, owner = 1 },
+    { id = 53, owner = 2 }, { id = 54, owner = 1, mercenary = true }, { id = 55, owner = 1, corpse = true },
+    { id = 56, owner = 1 },
+  } end
+  local w = world.read(settings.defaults())
+  eq(#w.pets, 3, "three own living pets")
+  eq(w.pets[1].id, 50, "sorted by id first")
+  eq(w.pets[2].id, 51, "second")
+  eq(w.pets[3].id, 52, "third")
+  eq(w.pet.id, 50, "the focused pet stays w.pet")
+end)
+
+case("world: the pet id list is cached for a second and refreshed on zone, character, focus or clock going back", function()
+  local state, world = client({
+    { id = 50, hp = 100, kind = "Pet" }, { id = 51, hp = 100, kind = "Pet" },
+  }, {}, 9)
+  state.pet = { id = 50, combat = true, target = 9 }
+  local calls = 0
+  state.hs.spawns = function()
+    calls = calls + 1
+    return { { id = 50, owner = state.me_id }, { id = 51, owner = state.me_id } }
+  end
+  local w = world.read(settings.defaults())
+  eq(calls, 1, "first read")
+  eq(w.zone, "testzone", "zone is set before the pet block")
+  state.now = 100500
+  world.read(settings.defaults())
+  eq(calls, 1, "within the cache second")
+  state.now = 101000
+  world.read(settings.defaults())
+  eq(calls, 2, "after the cache second")
+  state.zone = "otherzone"
+  w = world.read(settings.defaults())
+  eq(calls, 3, "zone change refreshes at once")
+  eq(w.zone, "otherzone", "new zone kept")
+  state.pet = { id = 51, combat = true, target = 9 }
+  world.read(settings.defaults())
+  eq(calls, 4, "focus change refreshes at once")
+  state.me_id = 2
+  world.read(settings.defaults())
+  eq(calls, 5, "character change refreshes at once")
+  state.now = 100000
+  world.read(settings.defaults())
+  eq(calls, 6, "a clock going back refreshes at once")
+end)
+
+case("world: without hs.spawns or with an empty list, w.pets falls back to the focused pet", function()
+  local state, world = client({ { id = 50, hp = 100, kind = "Pet" } }, {}, 9)
+  state.pet = { id = 50, combat = true, target = 9 }
+  local w = world.read(settings.defaults())
+  eq(#w.pets, 1, "no hs.spawns: focused pet")
+  eq(w.pets[1].id, 50, "the focused pet")
+  state.hs.spawns = function() return {} end
+  state.now = 101000
+  w = world.read(settings.defaults())
+  eq(#w.pets, 1, "empty hs.spawns list: focused pet")
+  eq(w.pets[1].id, 50, "the focused pet again")
+  state.pet = nil
+  state.now = 102000
+  w = world.read(settings.defaults())
+  eq(#w.pets, 0, "no focused pet: empty")
 end)
 
 case("world: spells, clickies and abilities mark whether they use the selected target", function()

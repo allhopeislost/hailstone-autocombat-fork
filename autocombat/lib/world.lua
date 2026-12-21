@@ -11,6 +11,7 @@ local CONS = { GREY = "grey", GREEN = "green", ["LIGHT BLUE"] = "lightblue", BLU
   YELLOW = "yellow", RED = "red" }
 
 local BARD = 8 -- the class id: a bard sings on the move
+local PET_CACHE_MS = 1000 -- how long the own-pet id list is trusted (hs.spawns reads every spawn)
 
 -- Target types that do not use the selected target: Self casts on the caster, Group v1/v2 on the caster's group,
 -- PB AE and caster/directional AEs around the caster, Hatelist on the caster's hatelist, and Pet/Pet2 pick the pet
@@ -26,6 +27,8 @@ local NO_SELECTED_TARGET = {
 local function needs_selected_target(target_type)
   return not NO_SELECTED_TARGET[target_type or ""]
 end
+
+local pet_cache = { at = -1, me_id = nil, zone = nil, focus_id = nil, ids = {} }
 
 local function pct(v) return tonumber(v) or 100 end
 
@@ -343,6 +346,7 @@ function M.read(settings, allowed, faction_lookup)
   w.me = me_table(mq.TLO.Me, #w.haters)
   w.target_id = tonumber(mq.TLO.Target.ID()) or 0
   w.target = w.target_id ~= 0 and spawn_by_id(w.target_id) or nil
+  w.zone = mq.TLO.Zone.ShortName() or ""
   local pet = mq.TLO.Me.Pet
   if pet() and (tonumber(pet.ID()) or 0) ~= 0 then
     w.pet = spawn_by_id(pet.ID())
@@ -353,6 +357,32 @@ function M.read(settings, allowed, faction_lookup)
       w.pet.target_id = tonumber(pet.Target.ID()) or 0
     end
   end
+  -- Every own pet, for the multi-pet pet order on Project Triune. hs.spawns() is costly: cache the ids for a second
+  -- (keyed on the character, zone and focused pet), read each pet's spawn data per tick. Without hs.spawns (or with no
+  -- owned pets) fall back to the focused pet.
+  w.pets = {}
+  if type(hs.spawns) == "function" then
+    local focus_id = w.pet and w.pet.id or 0
+    local cache_ok = pet_cache.me_id == w.me.id and pet_cache.zone == w.zone and pet_cache.focus_id == focus_id
+      and now >= pet_cache.at and now - pet_cache.at < PET_CACHE_MS
+    if not cache_ok then
+      local ids = {}
+      local list = hs.spawns() or {}
+      for _, sp in ipairs(list) do
+        if sp.id and sp.id ~= w.me.id and sp.owner == w.me.id and not sp.corpse and not sp.mercenary then
+          ids[#ids + 1] = sp.id
+        end
+      end
+      table.sort(ids)
+      pet_cache.me_id, pet_cache.zone, pet_cache.focus_id, pet_cache.at, pet_cache.ids =
+        w.me.id, w.zone, focus_id, now, ids
+    end
+    for _, id in ipairs(pet_cache.ids) do
+      local sp = spawn_by_id(id)
+      if sp and not sp.dead then w.pets[#w.pets + 1] = sp end
+    end
+  end
+  if #w.pets == 0 and w.pet then w.pets[1] = w.pet end
   w.group, w.assist = group_tables(settings)
   w.nav_active = mq.TLO.Navigation.Active() == true
   -- /stick pause and unpause (Hailstone 0.7.4-beta), which came with Stick.Stopped: a boolean there, nothing before.
@@ -364,7 +394,6 @@ function M.read(settings, allowed, faction_lookup)
   if settings.general.reposition then
     w.move_stuck = tlo_bool("MoveUtils", "Stuck")
   end
-  w.zone = mq.TLO.Zone.ShortName() or ""
   function w.mob_con(id, name)
     return faction_lookup and faction_lookup(id, w.zone, w.now, name) or nil
   end

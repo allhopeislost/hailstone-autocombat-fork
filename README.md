@@ -287,6 +287,20 @@ Summon Companion brought it), on any client. A new pet (resummoned mid-fight) is
 feign death, since it would put you back on the mob's hate list. A pet that is too far away is noted once per mob in
 the log.
 
+On Project Triune the order reaches every pet at once. Auto Combat reads your own pets from the client's spawn list
+(owned pets; owner-less swarm pets are not in the set) and sends one `#petcmd attack all` on a new fight target, also
+when the pet in your pet window is already on it. A new target order waits at least 2 seconds after the previous group
+order, so rapidly switching targets does not spam the server. Only that focused pet's target is readable, so it is
+used as the sign that the order arrived; the other pets are assumed to have received the same order. Like the
+single-pet path, only the current target's record is kept: switching focus between pets keeps the counters and notes,
+while switching targets, changing zone, ending the fight, pausing or stopping starts fresh. Pets farther than 140 from
+the mob at an order are remembered and get one more order when they come within reach; a pet that disappears only
+leaves that list. A pet that stays far away does not block the normal repeat orders while the focused pet is within
+reach. All orders for a target, including drift orders and far-to-near resends, count under the same limit of four
+orders per target; drift is also limited to three rounds. A retry that keeps failing, and a pet that keeps leaving,
+are each noted once, about the pet in the pet window. New pets can show up in the list up to one second later because
+the pet list is cached; a newly summoned pet mid-fight gets no separate order.
+
 **Stand still while casting** (General page, on by default): while a spell or a clicky with a cast time goes,
 Auto Combat holds its `/stick` and its walk where they are (`/stick pause`), so moving does not interrupt the cast,
 and lets them go on once the cast is over (a cast that does not start is let go after a moment). Your own casts
