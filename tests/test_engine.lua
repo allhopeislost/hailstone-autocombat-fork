@@ -312,6 +312,37 @@ case("engine: a heal on yourself mid-fight targets you, casts, and goes back to 
   check(io.has("/cast 1") and not io.has("/target id 1"), "self only: just cast")
 end)
 
+case("engine: a Self AA and a group buff on me cast without changing the target, while an unknown ability keeps the switch", function()
+  -- A self-only AA (Blade Guardian) is cast on the caster without the player's selected target changing.
+  local s, e, io = setup({ abilities = { { name = "Blade Guardian", kind = "aa", target = "self", phase = "combat" } } })
+  local s2, e2, io2 = setup({ spells = { { name = "Group Buff", target = "self", phase = "combat" } } })
+  local s3, e3, io3 = setup({ spells = { { name = "Heal", target = "self", phase = "combat" } } })
+  local s4, e4, io4 = setup({ abilities = { { name = "Old AA", kind = "aa", target = "self", phase = "combat" } } })
+  local mob = fake.spawn({ id = 9 })
+  local w = fake.world({ haters = { mob }, target = mob, me = { combat = true },
+    ready = { ["aa:Blade Guardian"] = true },
+    abilities = { ["aa:Blade Guardian"] = { target_type = "Self", needs_target = false } } })
+  engine.tick(e, w, s, io)
+  eq(io.used[1], "aa:Blade Guardian", "uses the AA")
+  check(not io.has("/target id 1"), "Self AA: no target switch to me")
+  check(not io.has("/attack off"), "Self AA: attack stays on")
+  check(not io.has("/attack on"), "Self AA: not re-enabled")
+  local w2 = fake.world({ haters = { mob }, target = mob, me = { combat = true },
+    spells = { ["Group Buff"] = { gem = 1, ready = true, range = 0, target_type = "Group v2", needs_target = false } } })
+  engine.tick(e2, w2, s2, io2)
+  check(io2.has("/cast 1"), "group buff casts")
+  check(not io2.has("/target id 1") and not io2.has("/attack off"), "group buff: no target switch or attack off")
+  local w3 = fake.world({ haters = { mob }, target = mob, me = { combat = true },
+    spells = { Heal = { gem = 2, ready = true, range = 100, target_type = "Single", needs_target = true } } })
+  engine.tick(e3, w3, s3, io3)
+  local seq = table.concat(io3.lines, "|")
+  check(seq:find("/attack off|/target id 1|/cast 2|/target id 9|/attack on", 1, true) ~= nil, "heal sequence: " .. seq)
+  local w4 = fake.world({ haters = { mob }, target = mob, me = { combat = true }, ready = { ["aa:Old AA"] = true } })
+  engine.tick(e4, w4, s4, io4)
+  check(io4.has("/target id 1"), "unknown ability keeps the safe target switch")
+  eq(io4.used[1], "aa:Old AA", "and still uses the ability")
+end)
+
 case("engine: manual partial fights only the NPC you target once you attack or it is on you, and never moves you", function()
   local s, e, io = setup({ style = "partial" })
   local mob = fake.spawn({ id = 9 })

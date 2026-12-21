@@ -23,7 +23,8 @@ end
 -- opts: me = {...}, target = spawn, haters = {spawns}, spells = {name = {...}}, ready = {kind:name = true},
 -- spawns = {spawns (by id)}, hunt = {spawns}, paths = {id = length}, pet, group, assist, now, allowed,
 -- mesh = {loaded, complete, built, total}, npcs = {spawns} (the NPCs about, for the counts),
--- items = {name = {slot, sub, ready_in, cast_time, range, self_only, charges, max_charges}} (carried click items)
+-- items = {name = {slot, sub, ready_in, cast_time, range, self_only, needs_target, charges, max_charges}},
+-- abilities = {["kind:name"] = {target_type, needs_target}} (a row's ability targeting)
 function M.world(opts)
   opts = opts or {}
   local me = {
@@ -58,6 +59,7 @@ function M.world(opts)
   function w.spawn(id) return by_id[id] end
   function w.spell(name) return (opts.spells or {})[name] end
   function w.item(name) return (opts.items or {})[name] end
+  function w.ability(kind, name) return (opts.abilities or {})[kind .. ":" .. name] end
   function w.ready(row)
     if row.kind == "item" then
       local it = w.item(row.name)
