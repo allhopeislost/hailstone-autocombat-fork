@@ -82,6 +82,32 @@ local function casts_within(memory, k, id, now, recast)
   return n
 end
 
+-- Whether a row's action slows the target's attack speed (world.slows reads Spell.SlowPct).
+function M.slows(row, world)
+  return world.slows ~= nil and world.slows(row) == true
+end
+
+-- Slow immunity learned from the server for a target (same spawn, same zone). Cleared by the engine when the spawn
+-- is gone, dead or the zone changes.
+function M.slow_immune(memory, id, zone, name)
+  local rec = id and memory.slow_immune and memory.slow_immune[id]
+  if not rec or rec.zone ~= zone then return false end
+  return name == nil or rec.name == name
+end
+
+function M.mark_slow_immune(memory, id, name, zone)
+  if not id or not zone then return false end
+  memory.slow_immune = memory.slow_immune or {}
+  local rec = memory.slow_immune[id]
+  if rec and rec.name == name and rec.zone == zone then return false end
+  memory.slow_immune[id] = { name = name, zone = zone }
+  return true
+end
+
+function M.clear_slow_immune(memory)
+  memory.slow_immune = {}
+end
+
 -- Why a row cannot fire now ("" when it can), for the window's "why not" column and the tests.
 function M.blocker(list, i, row, world, memory)
   if not row.enabled then return "off" end
@@ -100,6 +126,8 @@ function M.blocker(list, i, row, world, memory)
   local to = M.recipient(row, world)
   if not to then return "no " .. row.target end
   if row.target == "enemy" and to.los == false then return "not in sight" end
+  if row.target == "enemy" and to.id and M.slow_immune(memory, to.id, world.zone, to.name)
+      and M.slows(row, world) then return "slow immune" end
   local ready, why = world.ready(row)
   if not ready then return why or "not ready" end
   if row.kind == "spell" or row.kind == "item" then
@@ -191,7 +219,7 @@ function M.fired(list, i, row, memory, now, target_id)
   end
 end
 
-function M.new_memory() return { last = {}, per_target = {}, tried = {}, casts = {} } end
+function M.new_memory() return { last = {}, per_target = {}, tried = {}, casts = {}, slow_immune = {} } end
 
 -- A new fight forgets the per-target recasts of mobs that are gone (kept small).
 function M.forget_targets(memory, alive)

@@ -23,8 +23,8 @@ end
 -- opts: me = {...}, target = spawn, haters = {spawns}, spells = {name = {...}}, ready = {kind:name = true},
 -- spawns = {spawns (by id)}, hunt = {spawns}, paths = {id = length}, pet, group, assist, now, allowed,
 -- mesh = {loaded, complete, built, total}, npcs = {spawns} (the NPCs about, for the counts),
--- items = {name = {slot, sub, ready_in, cast_time, range, self_only, needs_target, charges, max_charges}},
--- abilities = {["kind:name"] = {target_type, needs_target}} (a row's ability targeting)
+-- items = {name = {slot, sub, ready_in, cast_time, range, self_only, needs_target, slow, charges, max_charges}},
+-- abilities = {["kind:name"] = {target_type, needs_target, slow}} (a row's ability targeting, and whether it slows)
 function M.world(opts)
   opts = opts or {}
   local me = {
@@ -60,6 +60,18 @@ function M.world(opts)
   function w.spell(name) return (opts.spells or {})[name] end
   function w.item(name) return (opts.items or {})[name] end
   function w.ability(kind, name) return (opts.abilities or {})[kind .. ":" .. name] end
+  function w.slows(row)
+    if row.kind == "spell" then
+      local s = w.spell(row.name)
+      return s ~= nil and s.slow == true
+    end
+    if row.kind == "item" then
+      local it = w.item(row.name)
+      return it ~= nil and it.slow == true
+    end
+    local a = w.ability(row.kind, row.name)
+    return a ~= nil and a.slow == true
+  end
   function w.ready(row)
     if row.kind == "item" then
       local it = w.item(row.name)

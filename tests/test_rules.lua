@@ -141,6 +141,34 @@ case("rules: only the row's own debuff is watched; its other conditions still co
     "another click spell: not watched")
 end)
 
+case("rules: slow rows are skipped on a marked slow-immune target, while other rows and targets go on", function()
+  local r = rows({
+    { name = "Slow", target = "enemy", phase = "combat" },
+    { name = "Nuke", target = "enemy", phase = "combat" },
+  })
+  local spells = { Slow = { gem = 1, ready = true, range = 200, slow = true },
+    Nuke = { gem = 2, ready = true, range = 200, slow = false } }
+  local mob = fake.spawn({ id = 9, name = "a boss" })
+  local w = fake.world({ target = mob, haters = { mob }, spells = spells })
+  w.fighting = true
+  local m = rules.new_memory()
+  eq(rules.mark_slow_immune(m, 9, "a boss", "testzone"), true, "new mark")
+  eq(rules.mark_slow_immune(m, 9, "a boss", "testzone"), false, "already marked")
+  eq(rules.blocker("spells", 1, r[1], w, m), "slow immune", "slow row blocked")
+  eq(rules.blocker("spells", 2, r[2], w, m), "", "non-slow row still ready")
+  eq(rules.next("spells", r, w, m), 2, "the nuke fires instead")
+  w.target = fake.spawn({ id = 10, name = "a boss" })
+  eq(rules.blocker("spells", 1, r[1], w, m), "", "another target is not blocked")
+  w.target = fake.spawn({ id = 9, name = "other name" })
+  eq(rules.blocker("spells", 1, r[1], w, m), "", "recycled id with another name is not blocked")
+  w.target = fake.spawn({ id = 9, name = "a boss" })
+  w.zone = "otherzone"
+  eq(rules.blocker("spells", 1, r[1], w, m), "", "another zone is not blocked")
+  w.zone = "testzone"
+  rules.clear_slow_immune(m)
+  eq(rules.blocker("spells", 1, r[1], w, m), "", "cleared")
+end)
+
 case("rules: a row for someone missing does not fire; disabled rows never", function()
   local r = rows({ { name = "Pet Heal", target = "pet", phase = "always" }, { name = "Off", enabled = false, phase = "always", target = "self" } })
   local w = fake.world({ spells = { ["Pet Heal"] = { gem = 1, ready = true }, Off = { gem = 2, ready = true } } })

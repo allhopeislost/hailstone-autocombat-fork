@@ -25,20 +25,23 @@ local WIRE_TIERS = { "Ally", "Warmly", "Kindly", "Amiably", "Indifferent",
 -- side effect of /consider. Their wire opcode and target field may vary;
 -- do not require either when matching a known notice from our own request.
 local CON_NOTICES = {
-  ["Something about this creature's gaze tells you it cannot be swayed by enchantments!"] = true,
-  ["This creature's will is unbreakable - mesmerizing magic would have no effect!"] = true,
-  ["This being moves with supernatural grace that defies any attempt to hinder its speed!"] = true,
+  ["Something about this creature's gaze tells you it cannot be swayed by enchantments!"] = "gaze",
+  ["This creature's will is unbreakable - mesmerizing magic would have no effect!"] = "mez",
+  ["This being moves with supernatural grace that defies any attempt to hinder its speed!"] = "slow",
 }
 
 local function normal(name)
   return (name or ""):lower():gsub("_", " "):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
-function M.new() return { zone = nil, entries = {}, pending = nil, issued = {}, notice = nil } end
+function M.new()
+  return { zone = nil, entries = {}, slow = {}, pending = nil, issued = {}, notice = nil, owner = nil, request_seq = 0 }
+end
 
 function M.set_zone(c, zone)
   if zone ~= c.zone then
-    c.zone, c.entries, c.pending, c.issued, c.notice = zone, {}, nil, {}, nil
+    c.zone, c.entries, c.slow, c.pending, c.issued, c.notice, c.owner, c.request_seq =
+      zone, {}, {}, nil, {}, nil, nil, 0
   end
 end
 
@@ -70,6 +73,34 @@ local function store(c, id, name, tier, now)
   c.entries[id] = { tier = tier, name = normal(name), at = now }
 end
 
+-- Slow immunity from the consider notice, kept apart from the faction cache: the slow flag must survive a reply
+-- without a tier (or a later reply replacing the entry).
+local function store_slow(c, id, name, now)
+  if not c.slow[id] then
+    local count, oldest_id, oldest_at = 0, nil, math.huge
+    for key, entry in pairs(c.slow) do
+      if now - entry.at >= M.CACHE_MS then
+        c.slow[key] = nil
+      else
+        count = count + 1
+        if entry.at < oldest_at then oldest_id, oldest_at = key, entry.at end
+      end
+    end
+    if count >= M.MAX_ENTRIES then c.slow[oldest_id] = nil end
+  end
+  c.slow[id] = { name = normal(name), at = now }
+end
+
+function M.slow_immune(c, id, now, name)
+  local entry = c.slow[id]
+  if entry and now - entry.at >= 0 and now - entry.at < M.CACHE_MS
+      and (not name or entry.name == normal(name)) then
+    return true
+  end
+  if entry then c.slow[id] = nil end
+  return false
+end
+
 -- Request the server's faction for a specific NPC directly. No /target or
 -- /consider command is needed. The 20-byte RoF2 request is five LE dwords:
 -- player ID, target ID, faction=0, level=0, pvp_con+padding=0.
@@ -79,8 +110,14 @@ function M.request(c, id, name, now, player_id)
   end
   if type(id) ~= "number" or id <= 0 or type(player_id) ~= "number" or player_id <= 0 then return nil end
   c.pending = { id = id, name = name, player_id = player_id, at = now }
-  c.issued[id] = { player_id = player_id, at = now }
-  c.notice = { id = id, player_id = player_id, at = now }
+  c.issued[id] = { player_id = player_id, at = now, name = name }
+  c.request_seq = (c.request_seq or 0) + 1
+  c.notice = { id = id, name = name, player_id = player_id, at = now, seq = c.request_seq }
+  -- Keep the last replied/pending owner for the consider notices: a delayed notice for it must not be attributed
+  -- to the next candidate requested before the new reply comes in.
+  if not c.owner or now - c.owner.at > M.NOTICE_MS then
+    c.owner = { id = id, name = name, at = now }
+  end
   return string.pack("<I4I4I4I4I4", player_id, id, 0, 0, 0)
 end
 
@@ -94,13 +131,18 @@ function M.record_packet(c, opcode, data, now)
   -- Some EQEmu derivatives zero the player field in the reply. The target
   -- spawn ID plus an outstanding recent request still identify OUR response.
   -- Do not accept an unrelated nonzero player ID.
-  if not sent or (player_id ~= 0 and sent.player_id ~= player_id) then return false end
+  if not sent or (player_id ~= 0 and sent.player_id ~= player_id) then
+    c.owner = nil -- a manual /consider: its notices are not ours to attribute
+    return false
+  end
   local elapsed = now - sent.at
   if elapsed < 0 or elapsed > M.REPLY_MS + 1000 then
     c.issued[target_id] = nil
+    c.owner = nil
     return false
   end
   c.issued[target_id] = nil
+  c.owner = { id = target_id, name = sent.name, at = now }
   local p = c.pending
   if p and p.id == target_id and (player_id == 0 or p.player_id == player_id) then
     c.pending = nil
@@ -130,11 +172,14 @@ function M.record_notice(c, opcode, data, now)
   end
   -- OP_Consider itself has a distinct binary layout, handled by record_packet.
   if opcode == M.OPCODE then return false end
-  for text in pairs(CON_NOTICES) do
+  for text, kind in pairs(CON_NOTICES) do
     -- In OP_SpecialMesg this is the final field; in channel or other packets
     -- the following byte is NUL. An arbitrary chat quote with extra words
     -- after the phrase must not be mistaken for the server's system notice.
     if data:find(text .. "\0", 1, true) or data:sub(-#text) == text then
+      if kind == "slow" and c.owner and now - c.owner.at >= 0 and now - c.owner.at <= M.NOTICE_MS then
+        store_slow(c, c.owner.id, c.owner.name, now)
+      end
       return true
     end
   end
@@ -146,6 +191,7 @@ function M.cancel(c, discard)
   -- the request itself failed, nothing was sent, so remove the marker too.
   if discard and c.pending then
     c.issued[c.pending.id] = nil
+    if c.owner and c.notice and c.owner.id == c.pending.id and c.owner.at == c.notice.at then c.owner = nil end
     c.notice = nil
   end
   c.pending = nil

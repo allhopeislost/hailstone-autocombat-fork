@@ -17,6 +17,7 @@ local targeting = require('lib.targeting')
 local mobcon = require('lib.mobcon')
 local whitelist = require('lib.whitelist')
 local watchdog = require('lib.reach')
+local reach_evidence = require('lib.reach_evidence')
 
 local M = {}
 
@@ -45,6 +46,11 @@ local PET_STOP_SLACK = 20     -- pet hunt: a stopped player walks up again only 
 local HOLD_GRACE_MS = 1500    -- a hold made for a cast stays at least this long, for a cast the server starts late
 local SONG_SETTLE_MS = 500    -- a bard: after a song's own cast, this long before its repeats no longer count
 local MOB_NAV_DISTANCE = 10  -- how near the hunt's and pet hunt's walk up to a mob goes
+local SLOW_IMMUNE_ID = 242   -- OP_SimpleMessage string "Your target is immune to changes in its attack speed."
+local SLOW_REPLY_MS = 5000   -- how long after a slow cast's cast time the immunity message may arrive
+local SLOW_REPLY_SLACK_MS = 500 -- a message this early may still be for that cast (clock and packet timing)
+local SLOW_CAST_KEEP = 4     -- recent slow casts kept for matching a message
+local SLOW_SIGNAL_KEEP = 8   -- received immunity messages kept until the next tick
 
 function M.new()
   return {
@@ -80,6 +86,9 @@ function M.new()
     last = "",           -- the last thing it did, for the window
     log = {},            -- the last few lines
     reach = watchdog.new(), -- the reach watchdog's state and marks (lib/reach.lua)
+    zone = nil,          -- world zone this state belongs to
+    slow_casts = {},     -- recent slow casts on enemy targets, for matching the server's immunity message
+    slow_messages = {},  -- immunity messages seen by the packet hook, handled on the next tick
   }
 end
 
@@ -92,6 +101,18 @@ end
 
 -- A line in the log (and the window's last thing done) for something the script did outside a fight.
 function M.note(e, text, io) note(e, text, io) end
+
+-- Called from the client's shared OP_SimpleMessage packet hook. Only records the immunity message; the next tick
+-- matches it to a pending slow cast and marks the target. Never drops the packet (the chat line stays visible).
+function M.read_slow_packet(e, opcode, data, now)
+  if opcode ~= reach_evidence.MESSAGE_OPCODE then return false end
+  if type(data) ~= "string" or #data < 4 then return false end
+  if string.unpack("<I4", data) ~= SLOW_IMMUNE_ID then return false end
+  e.slow_messages = e.slow_messages or {}
+  e.slow_messages[#e.slow_messages + 1] = { at = now }
+  while #e.slow_messages > SLOW_SIGNAL_KEEP do table.remove(e.slow_messages, 1) end
+  return true
+end
 
 local function stop_moving(e, io)
   if e.stick_id ~= 0 then
@@ -147,6 +168,7 @@ function M.pause(e, io, why)
   e.attack_on, e.pet_out = false, false
   e.pet_sent = {}
   e.pet_group_at = nil
+  e.slow_casts, e.slow_messages = {}, {}
   watchdog.forget(e.reach)
   e.fight_id, e.engage_id, e.engage_since, e.hunt, e.look_why = 0, 0, nil, nil, nil
   e.consider = nil
@@ -358,6 +380,17 @@ local function fire(e, list, i, row, to, world, io, s)
     e.last_action[list] = world.now
     local verb = row.kind == "spell" and "Cast" or row.kind == "item" and "Clicked" or "Used"
     note(e, string.format("%s %s on %s", verb, row.name, to.name or "?"), io)
+    if row.target == "enemy" and to.id and world.slows and world.slows(row) then
+      local cast_ms = spell and spell.cast_time or item and item.cast_time or 0
+      cast_ms = tonumber(cast_ms) or 0
+      e.slow_casts = e.slow_casts or {}
+      e.slow_casts[#e.slow_casts + 1] = {
+        id = to.id, name = to.name, zone = world.zone, cast_at = world.now,
+        ready_at = world.now + cast_ms - SLOW_REPLY_SLACK_MS,
+        expires = world.now + cast_ms + SLOW_REPLY_MS,
+      }
+      while #e.slow_casts > SLOW_CAST_KEEP do table.remove(e.slow_casts, 1) end
+    end
   end
   return ok
 end
@@ -845,6 +878,11 @@ local function fight(e, world, s, io, f)
   end
   -- The watchdog's walk round (started or still running): the rows wait the same way.
   if watchdog.walk(e.reach, s, f.id, pet_hunt) then return end
+  -- On Project Triune the consider notice already told us the mob is slow-immune.
+  if world.mob_slow and world.mob_slow(f.id, f.name)
+      and rules.mark_slow_immune(e.memory, f.id, f.name, world.zone) then
+    note(e, string.format("%s is immune to slow; not casting slow on it", f.name or "The mob"), io)
+  end
   fire_rows(e, world, s, io)
 end
 
@@ -870,6 +908,7 @@ local function fight_over(e, world, s, io)
   end
   e.pet_sent = {}
   e.pet_group_at = nil
+  e.slow_casts, e.slow_messages = {}, {}
   -- A dead mob leaves the pet nothing to be called back from; one dropped alive (ignored) may still hold it.
   if not alive(f) then e.pet_out = false end
   local alive = {}
@@ -1166,6 +1205,57 @@ local function follow_assist(e, world, s, io)
   e.status = "Assisting " .. a.name
 end
 
+-- Zone/lifetime upkeep for slow immunity, and matching immunity messages to the slow cast that just landed.
+-- The message carries no spawn id: a pending cast is eligible once its cast time (less a little slack) has passed
+-- and until its reply window ends. One candidate id marks it; two different ones are ambiguous and mark nothing.
+local function slow_tick(e, world, io)
+  if e.zone ~= world.zone then
+    e.zone = world.zone
+    rules.clear_slow_immune(e.memory)
+    e.slow_casts, e.slow_messages = {}, {}
+  end
+  local casts = {}
+  for _, rec in ipairs(e.slow_casts or {}) do
+    if rec.zone == world.zone and world.now <= rec.expires then casts[#casts + 1] = rec end
+  end
+  e.slow_casts = casts
+  -- Slow immunity belongs to this live spawn only: drop marks when it is gone, dead or the id now names another mob.
+  local marks = e.memory.slow_immune or {}
+  for id, rec in pairs(marks) do
+    local sp = world.spawn and world.spawn(id) or nil
+    if rec.zone ~= world.zone or not sp or sp.dead or (sp.name and sp.name ~= rec.name) then marks[id] = nil end
+  end
+  local messages = e.slow_messages or {}
+  e.slow_messages = {}
+  for _, msg in ipairs(messages) do
+    local ready, ids = {}, {}
+    for _, rec in ipairs(e.slow_casts) do
+      if msg.at >= rec.ready_at and msg.at <= rec.expires then
+        ready[#ready + 1] = rec
+        ids[rec.id] = true
+      end
+    end
+    local n_ids, only_id = 0, nil
+    for id in pairs(ids) do n_ids, only_id = n_ids + 1, id end
+    if n_ids > 0 then
+      local kept = {}
+      for _, rec in ipairs(e.slow_casts) do
+        if not (msg.at >= rec.ready_at and msg.at <= rec.expires) then kept[#kept + 1] = rec end
+      end
+      e.slow_casts = kept
+      if n_ids == 1 then
+        local pick
+        for _, rec in ipairs(ready) do
+          if not pick or rec.cast_at >= pick.cast_at then pick = rec end
+        end
+        if pick and rules.mark_slow_immune(e.memory, only_id, pick.name, pick.zone) then
+          note(e, string.format("%s is immune to slow; not casting slow on it", pick.name or "The mob"), io)
+        end
+      end
+    end
+  end
+end
+
 -- ---------------------------------------------------------------- the tick
 
 -- Memorizing can occupy a whole tick, so the script checks these stops before starting a gem too.
@@ -1184,6 +1274,7 @@ function M.tick(e, world, s, io)
   local why = M.pause_reason(world, s)
   if why then return M.pause(e, io, why) end
   read_song(e, world, s)
+  slow_tick(e, world, io)
   local me = world.me
   -- A plan belongs to the mode that chose its moves. Cancel it before releasing a held
   -- walk or letting its unreachable marks influence the next target.

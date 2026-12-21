@@ -562,6 +562,26 @@ end)
 -- The items carried with a click effect (world.clickies), for the Items page; a list of tables, each with the
 -- click spell's id and name, cast time, recast and how long it still has to go.
 hs.ui_function("clickies", function() return world_mod.clickies() end)
+-- Whether a row's spell, click spell or ability cast spell is a slow (Spell.SlowPct > 0), for the window's badge.
+hs.ui_function("slow", function(kind, name)
+  if type(name) ~= "string" or name == "" then return false end
+  if kind == "item" then
+    for _, it in ipairs(world_mod.clickies()) do
+      if it.name:lower() == name:lower() then return it.slow == true end
+    end
+    return false
+  end
+  local sp
+  if kind == "aa" then
+    local aa = mq.TLO.AltAbility and mq.TLO.AltAbility(name)
+    if aa and aa() then sp = aa.Spell end
+  else
+    local s = mq.TLO.Spell(name)
+    if s and s() then sp = s end
+  end
+  if not sp or not sp() then return false end
+  return world_mod.spell_slows ~= nil and world_mod.spell_slows(sp) == true
+end)
 -- A starting Items row for a carried item, from its click spell (as Import spell bar's rows).
 hs.ui_function("row_for_item", function(name)
   if type(name) ~= "string" or name == "" then return nil end
@@ -721,10 +741,22 @@ end)
 -- and their associated notices; this avoids noisy, partly configured installs.
 can_read_consider = consider_hook and notice_hook
 
+-- One OP_SimpleMessage hook for both: the slow-immunity message (string id 242) feeds the engine, and while
+-- repositioning is on the client's "too far away" message feeds the reach evidence. Never drops the packet.
+local message_hook = pcall(hs.on_packet, 'zone', 'in', reach_evidence.MESSAGE_OPCODE, function(opcode, data)
+  local now = mq.gettime()
+  engine.read_slow_packet(E, opcode, data, now)
+  if S.general.reposition then
+    return reach_evidence.record_message(REACH, data, reach_target, now)
+  end
+  return false
+end)
+
 -- Reach evidence (lib/reach_evidence.lua): my swings (OP_Damage) and the client's "too far" (OP_SimpleMessage).
--- hs.on_packet has no way to take a handler off again, so the handlers are registered once, lazily, on the first tick
--- repositioning is on (a player who never turns it on pays nothing), and stay: while the option is off, or Auto Combat
--- is paused (no snapshot, so no IDs), they return at once. They never return true, which would drop the packet.
+-- hs.on_packet has no way to take a handler off again, so the damage handler is registered once, lazily, on the
+-- first tick repositioning is on (a player who never turns it on pays nothing), and stays: while the option is
+-- off, or Auto Combat is paused (no snapshot, so no IDs), it returns at once. Never returns true, which would
+-- drop the packet.
 local function watch_reach()
   if reach_tried or not S.general.reposition then return end
   reach_tried = true
@@ -732,11 +764,7 @@ local function watch_reach()
     if not S.general.reposition then return false end
     return reach_evidence.record_damage(REACH, data, reach_me, mq.gettime())
   end)
-  local ok_message = pcall(hs.on_packet, 'zone', 'in', reach_evidence.MESSAGE_OPCODE, function(_, data)
-    if not S.general.reposition then return false end
-    return reach_evidence.record_message(REACH, data, reach_target, mq.gettime())
-  end)
-  REACH.known = ok_damage and ok_message
+  REACH.known = ok_damage and message_hook
   if not REACH.known then
     say("cannot read combat packets here: a mob behind a door or with a large hitbox is not noticed when repositioning.")
   end
@@ -762,6 +790,9 @@ while true do
   local w = E.running and world_mod.read(S, allowed(), function(id, zone, now, name)
     mobcon.set_zone(con_cache, zone)
     return mobcon.lookup(con_cache, id, now, name)
+  end, function(id, zone, now, name)
+    mobcon.set_zone(con_cache, zone)
+    return mobcon.slow_immune(con_cache, id, now, name)
   end) or nil
   if w and w.in_game then mobcon.set_zone(con_cache, w.zone) end
   reach_me = w and w.in_game and tonumber(w.me.id) or 0

@@ -30,6 +30,16 @@ end
 
 local pet_cache = { at = -1, me_id = nil, zone = nil, focus_id = nil, ids = {} }
 
+-- Whether a spell slows attack speed (Spell.SlowPct, Hailstone's view of SPA 11 below 100% at the player's level).
+-- Older clients without SlowPct give nil, which counts as not slowing.
+local function slows_spell(sp)
+  if not sp then return false end
+  local ok, value = pcall(function() return sp.SlowPct() end)
+  return ok and (tonumber(value) or 0) > 0
+end
+
+function M.spell_slows(sp) return slows_spell(sp) end
+
 local function pct(v) return tonumber(v) or 100 end
 
 -- Someone's pet, a swarm pet among them. A swarm pet (an animated corpse, a necromancer's skeletons, a wizard's
@@ -263,7 +273,8 @@ local function click_table(it, slot, sub)
     max_charges = tonumber(it.click_max_charges) or -1,
     range = known and tonumber(sp.Range()) or 0, self_only = target_type == "Self",
     needs_target = needs_target,
-    beneficial = known and sp.Beneficial() == true, target_type = target_type,
+    beneficial = known and sp.Beneficial() == true, slow = known and slows_spell(sp) or false,
+    target_type = target_type,
     duration = known and tonumber(sp.Duration.TotalSeconds()) or 0, ae_range = known and tonumber(sp.AERange()) or 0,
   }
 end
@@ -333,7 +344,7 @@ local function stick_table()
 end
 
 -- The snapshot. `settings` (repaired) says which assist; `allowed` which modes the server lets run.
-function M.read(settings, allowed, faction_lookup)
+function M.read(settings, allowed, faction_lookup, slow_lookup)
   local now = mq.gettime()
   local w = { now = now, allowed = allowed or {} }
   w.in_game = mq.TLO.EverQuest.GameState() == "INGAME" and mq.TLO.Me() ~= nil
@@ -398,6 +409,10 @@ function M.read(settings, allowed, faction_lookup)
     return faction_lookup and faction_lookup(id, w.zone, w.now, name) or nil
   end
 
+  function w.mob_slow(id, name)
+    return slow_lookup and slow_lookup(id, w.zone, w.now, name) or nil
+  end
+
   local spawns = {}
   function w.spawn(id)
     if spawns[id] == nil then spawns[id] = spawn_by_id(id) or false end
@@ -425,6 +440,7 @@ function M.read(settings, allowed, faction_lookup)
       self_only = target_type == "Self",
       needs_target = needs_selected_target(target_type),
       target_type = target_type,
+      slow = slows_spell(sp),
     }
     spells[name] = t
     return t
@@ -437,9 +453,9 @@ function M.read(settings, allowed, faction_lookup)
     return items[name] or nil
   end
 
-  -- What an ability row needs for targeting: an AA's cast spell from AltAbility.Spell, or the spell of that name
-  -- for a discipline/skill. nil when the client has no target type for it (the engine then keeps the safe target
-  -- switch).
+  -- What an ability row needs: an AA's cast spell from AltAbility.Spell, or the spell of that name for a
+  -- discipline/skill, with its target type and whether it slows. nil when the client does not know it (the engine
+  -- then keeps the safe target switch).
   local abilities = {}
   function w.ability(kind, name)
     local key = tostring(kind) .. ":" .. tostring(name)
@@ -461,9 +477,24 @@ function M.read(settings, allowed, faction_lookup)
       return nil
     end
     local target_type = sp.TargetType() or ""
-    local t = { target_type = target_type, needs_target = needs_selected_target(target_type) }
+    local t = { target_type = target_type, needs_target = needs_selected_target(target_type), slow = slows_spell(sp) }
     abilities[key] = t
     return t
+  end
+
+  -- Whether a row's action slows the target's attack speed. Any row kind is checked: spells, item click spells and
+  -- abilities (an AA's or discipline's cast spell).
+  function w.slows(row)
+    if row.kind == "spell" then
+      local s = w.spell(row.name)
+      return s ~= nil and s.slow == true
+    end
+    if row.kind == "item" then
+      local it = w.item(row.name)
+      return it ~= nil and it.slow == true
+    end
+    local a = w.ability(row.kind, row.name)
+    return a ~= nil and a.slow == true
   end
 
   function w.ready(row)
