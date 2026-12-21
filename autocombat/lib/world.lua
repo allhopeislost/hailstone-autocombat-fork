@@ -11,6 +11,24 @@ local CONS = { GREY = "grey", GREEN = "green", ["LIGHT BLUE"] = "lightblue", BLU
   YELLOW = "yellow", RED = "red" }
 
 local BARD = 8 -- the class id: a bard sings on the move
+local PET_CACHE_MS = 1000 -- how long the own-pet id list is trusted (hs.spawns reads every spawn)
+
+-- Target types that do not use the selected target: Self casts on the caster, Group v1/v2 on the caster's group,
+-- PB AE and caster/directional AEs around the caster, Hatelist on the caster's hatelist, and Pet/Pet2 pick the pet
+-- themselves. Everything else (Single, targeted AE, lifetap, Free Target, ...) uses the selected target. Unknown or
+-- older values keep the safe target switch.
+local NO_SELECTED_TARGET = {
+  ["Self"] = true, ["Group v1"] = true, ["Group v2"] = true,
+  ["PB AE"] = true, ["AE PC v1"] = true, ["AE PC v2"] = true, ["AE Undead"] = true, ["AE Summoned"] = true,
+  ["Caster PB PC"] = true, ["Caster PB NPC"] = true, ["Directional AE"] = true, ["Beam"] = true,
+  ["Hatelist"] = true, ["Hatelist2"] = true, ["Pet"] = true, ["Pet2"] = true,
+}
+
+local function needs_selected_target(target_type)
+  return not NO_SELECTED_TARGET[target_type or ""]
+end
+
+local pet_cache = { at = -1, me_id = nil, zone = nil, focus_id = nil, ids = {} }
 
 local function pct(v) return tonumber(v) or 100 end
 
@@ -213,6 +231,9 @@ end
 local function click_table(it, slot, sub)
   local sp = mq.TLO.Spell(it.click_spell)
   local known = sp() ~= nil
+  local target_type = known and (sp.TargetType() or "") or ""
+  local needs_target
+  if known then needs_target = needs_selected_target(target_type) end
   return {
     name = it.name, id = it.id, icon = it.icon, slot = slot, sub = sub, worn = slot <= WORN_LAST,
     spell_id = it.click_spell, spell = known and (sp.Name() or "") or "",
@@ -220,8 +241,9 @@ local function click_table(it, slot, sub)
     ready_in = tonumber(it.click_ready_in) or 0, level = tonumber(it.click_level) or 0,
     req_level = tonumber(it.req_level) or 0, charges = tonumber(it.charges) or 0,
     max_charges = tonumber(it.click_max_charges) or -1,
-    range = known and tonumber(sp.Range()) or 0, self_only = known and sp.TargetType() == "Self",
-    beneficial = known and sp.Beneficial() == true, target_type = known and (sp.TargetType() or "") or "",
+    range = known and tonumber(sp.Range()) or 0, self_only = target_type == "Self",
+    needs_target = needs_target,
+    beneficial = known and sp.Beneficial() == true, target_type = target_type,
     duration = known and tonumber(sp.Duration.TotalSeconds()) or 0, ae_range = known and tonumber(sp.AERange()) or 0,
   }
 end
@@ -304,6 +326,7 @@ function M.read(settings, allowed, faction_lookup)
   w.me = me_table(mq.TLO.Me, #w.haters)
   w.target_id = tonumber(mq.TLO.Target.ID()) or 0
   w.target = w.target_id ~= 0 and spawn_by_id(w.target_id) or nil
+  w.zone = mq.TLO.Zone.ShortName() or ""
   local pet = mq.TLO.Me.Pet
   if pet() and (tonumber(pet.ID()) or 0) ~= 0 then
     w.pet = spawn_by_id(pet.ID())
@@ -314,6 +337,32 @@ function M.read(settings, allowed, faction_lookup)
       w.pet.target_id = tonumber(pet.Target.ID()) or 0
     end
   end
+  -- Every own pet, for the multi-pet pet order on Project Triune. hs.spawns() is costly: cache the ids for a second
+  -- (keyed on the character, zone and focused pet), read each pet's spawn data per tick. Without hs.spawns (or with no
+  -- owned pets) fall back to the focused pet.
+  w.pets = {}
+  if type(hs.spawns) == "function" then
+    local focus_id = w.pet and w.pet.id or 0
+    local cache_ok = pet_cache.me_id == w.me.id and pet_cache.zone == w.zone and pet_cache.focus_id == focus_id
+      and now >= pet_cache.at and now - pet_cache.at < PET_CACHE_MS
+    if not cache_ok then
+      local ids = {}
+      local list = hs.spawns() or {}
+      for _, sp in ipairs(list) do
+        if sp.id and sp.id ~= w.me.id and sp.owner == w.me.id and not sp.corpse and not sp.mercenary then
+          ids[#ids + 1] = sp.id
+        end
+      end
+      table.sort(ids)
+      pet_cache.me_id, pet_cache.zone, pet_cache.focus_id, pet_cache.at, pet_cache.ids =
+        w.me.id, w.zone, focus_id, now, ids
+    end
+    for _, id in ipairs(pet_cache.ids) do
+      local sp = spawn_by_id(id)
+      if sp and not sp.dead then w.pets[#w.pets + 1] = sp end
+    end
+  end
+  if #w.pets == 0 and w.pet then w.pets[1] = w.pet end
   w.group, w.assist = group_tables(settings)
   w.nav_active = mq.TLO.Navigation.Active() == true
   -- /stick pause and unpause (Hailstone 0.7.4-beta), which came with Stick.Stopped: a boolean there, nothing before.
@@ -325,7 +374,6 @@ function M.read(settings, allowed, faction_lookup)
   if settings.general.reposition then
     w.move_stuck = tlo_bool("MoveUtils", "Stuck")
   end
-  w.zone = mq.TLO.Zone.ShortName() or ""
   function w.mob_con(id, name)
     return faction_lookup and faction_lookup(id, w.zone, w.now, name) or nil
   end
@@ -347,13 +395,16 @@ function M.read(settings, allowed, faction_lookup)
       return nil
     end
     local gem = mq.TLO.Me.Gem(name)()
+    local target_type = sp.TargetType() or ""
     local t = {
       gem = tonumber(gem),
       ready = gem ~= nil and mq.TLO.Me.SpellReady(name)() == true,
       range = tonumber(sp.Range()) or 0,
       cast_time = tonumber(sp.MyCastTime()) or 0,
       mana = tonumber(sp.Mana()) or 0,
-      self_only = sp.TargetType() == "Self",
+      self_only = target_type == "Self",
+      needs_target = needs_selected_target(target_type),
+      target_type = target_type,
     }
     spells[name] = t
     return t
@@ -364,6 +415,35 @@ function M.read(settings, allowed, faction_lookup)
   function w.item(name)
     if items[name] == nil then items[name] = find_item(name, now) or false end
     return items[name] or nil
+  end
+
+  -- What an ability row needs for targeting: an AA's cast spell from AltAbility.Spell, or the spell of that name
+  -- for a discipline/skill. nil when the client has no target type for it (the engine then keeps the safe target
+  -- switch).
+  local abilities = {}
+  function w.ability(kind, name)
+    local key = tostring(kind) .. ":" .. tostring(name)
+    if abilities[key] ~= nil then return abilities[key] or nil end
+    local sp
+    if kind == "aa" then
+      local aa = mq.TLO.AltAbility and mq.TLO.AltAbility(name)
+      if not (aa and aa()) then
+        abilities[key] = false
+        return nil
+      end
+      sp = aa.Spell
+    else
+      local s = mq.TLO.Spell(name)
+      if s and s() then sp = s end
+    end
+    if not sp or not sp() then
+      abilities[key] = false
+      return nil
+    end
+    local target_type = sp.TargetType() or ""
+    local t = { target_type = target_type, needs_target = needs_selected_target(target_type) }
+    abilities[key] = t
+    return t
   end
 
   function w.ready(row)

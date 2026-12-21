@@ -5,6 +5,7 @@
 --   cmd(line),                  a command line (/target id 5, /cast 3, /attack on, /stick ..., /nav ...)
 --   pet_attack(),               sends the pet at the fight target (the server's own order on Project Triune)
 --   pet_back_off(),             optional: calls the pets back (every pet on Project Triune); else /pet back off
+--   pet_group() -> bool,        optional: one order reaches every pet (Project Triune)
 --   pet_retry_ms() -> ms,       optional: the first gap before the pet order goes again (longer on Project Triune)
 --   use(kind, name) -> bool,    a skill, combat ability or AA (hailstone.use_ability)
 --   delay(ms [, until_fn]),     waits inside the script's coroutine
@@ -34,6 +35,7 @@ local PET_TRIES = 4           -- ... and at most this many orders per pet and ta
 local PET_GRACE_MS = 1500     -- a pet that was on the fight target counts as gone off it after this long (a pet focus
                               -- change reads "no target" for a moment)
 local PET_DRIFT_MS = 5000     -- ... and is sent back at most this often (each order undoes a /pet back off or hold)
+local PET_GROUP_GAP_MS = 2000 -- multi-pet: minimum gap between group orders on newly switched targets
 local PET_DRIFT_ROUNDS = 3    -- ... and at most this many times per pet and target (stock EQEmu says "Attacking" on
                               -- each order)
 -- How near the pet must be to the mob for its attack order: stock EQEmu takes it up to 150 (Pets:AttackCommandRange),
@@ -62,9 +64,10 @@ function M.new()
     sat = false,         -- Auto Combat sat the player down
     stand_at = nil,      -- when a fight last sent /stand (STAND_RETRY_MS)
     attack_at = nil,     -- when /attack on was last sent (ATTACK_RETRY_MS); nil after Auto Combat's own /attack off
-    pet_sent = {},       -- fight target id -> { pet_id, zone, at, far, tries, rounds, confirmed, off_since,
-                         -- warned, gave_up, gave_up_noted, drift_noted }: the pet order on the current target only
-                         -- (see send_pet)
+    pet_sent = {},       -- fight target id -> { zone, at, tries, rounds, confirmed, off_since, warned, gave_up,
+                         -- gave_up_noted, drift_noted } (single pet: pet_id, far; multi-pet: far_ids); see send_pet
+    pet_group_at = nil,  -- multi-pet: when the last group order went (PET_GROUP_GAP_MS between new targets)
+    pet_group_zone = nil, -- multi-pet: the zone pet_group_at belongs to
     song = nil,          -- a bard: { name (lower case), seen, ended } of the song being sung
     memory = rules.new_memory(),
     last_action = { spells = -1e9, abilities = -1e9, items = -1e9 },
@@ -143,6 +146,7 @@ function M.pause(e, io, why)
   end
   e.attack_on, e.pet_out = false, false
   e.pet_sent = {}
+  e.pet_group_at = nil
   watchdog.forget(e.reach)
   e.fight_id, e.engage_id, e.engage_since, e.hunt, e.look_why = 0, 0, nil, nil, nil
   e.consider = nil
@@ -293,15 +297,27 @@ local function attack_on(e, world, io)
   e.attack_on, e.attack_at = true, world.now
 end
 
--- A cast, an ability or an item's click on `to` (a table from the snapshot with an id). A row for someone other than the fight
--- target targets them first and the fight target again after: attack off meanwhile, so it never swings at a
--- friend.
+-- A cast, an ability or an item's click on `to` (a table from the snapshot with an id). A row for someone other than
+-- the fight target targets them first and the fight target again after: attack off meanwhile, so it never swings at a
+-- friend. Not for actions that use no selected target: Self, group buffs, PB AE, Hatelist and Pet spells cast on
+-- their own without changing the player's target.
+local function action_needs_target(meta)
+  if not meta then return true end
+  if meta.needs_target ~= nil then return meta.needs_target end
+  return not meta.self_only
+end
+
 local function fire(e, list, i, row, to, world, io, s)
   local enemy = row.target == "enemy"
   local spell = row.kind == "spell" and world.spell(row.name) or nil
   local item = row.kind == "item" and world.item(row.name) or nil
-  local self_only = (spell and spell.self_only) or (item and item.self_only)
-  local retarget = not enemy and not self_only and to.id ~= world.target_id
+  local ability = not enemy and row.kind ~= "spell" and row.kind ~= "item" and world.ability
+    and world.ability(row.kind, row.name) or nil
+  local needs_target = true
+  if spell then needs_target = action_needs_target(spell)
+  elseif item then needs_target = action_needs_target(item)
+  elseif ability then needs_target = action_needs_target(ability) end
+  local retarget = not enemy and needs_target and to.id ~= world.target_id
   local back, attack_back = world.target_id, false
   if retarget then
     if world.me.combat then
@@ -495,9 +511,128 @@ local function pet_record(e, world, io, pet, f, on_it)
   return p
 end
 
+local function copy_set(set)
+  local out = {}
+  for k, v in pairs(set) do out[k] = v end
+  return out
+end
+
+-- The own pets now, keyed by id, and the set of them farther than PET_REACH from f.
+local function group_pets(world, f)
+  local cur, far = {}, {}
+  for _, p in ipairs(world.pets or {}) do
+    if p.id then
+      cur[p.id] = p
+      if distance(p, f) > PET_REACH then far[p.id] = true end
+    end
+  end
+  return cur, far
+end
+
+-- Project Triune: one order reaches every pet. The focused pet's target is the only one readable, so it tells whether
+-- the order arrived; pets too far at the last order are remembered in far_ids and get one more order when they come
+-- within reach (counted in tries, under the same cap). Like the single-pet path, only the current target's record is
+-- kept (switching targets or the zone, fight_over and pausing clear it); a new target order waits PET_GROUP_GAP_MS
+-- after the last group order so rapid target switching does not spam the server. A parked far pet does not block
+-- retries while the focused pet is within reach.
+local function send_pet_group(e, world, io, f)
+  for id, rec in pairs(e.pet_sent) do
+    if id ~= f.id or rec.zone ~= world.zone then e.pet_sent[id] = nil end
+  end
+  if e.pet_group_zone ~= world.zone then e.pet_group_at, e.pet_group_zone = nil, world.zone end
+  local pet = world.pet
+  local cur, far_now = group_pets(world, f)
+  local on_it = pet ~= nil and pet.target_known and pet.target_id == f.id
+  local p = e.pet_sent[f.id]
+
+  if p then
+    p.far_ids = p.far_ids or {}
+    -- A pet that disappeared only leaves far_ids; it does not cause an order.
+    for id in pairs(p.far_ids) do
+      if not cur[id] then p.far_ids[id] = nil end
+    end
+    if on_it then
+      p.confirmed, p.off_since = true, nil
+    elseif p.confirmed and pet and pet.target_known then
+      p.off_since = p.off_since or world.now
+    elseif pet and pet.target_known and p.tries >= PET_TRIES and world.now - p.at >= pet_gap(io, p.tries) then
+      p.gave_up = true
+    end
+  end
+
+  local far_near, far_waiting = false, false
+  if p then
+    for id in pairs(p.far_ids) do
+      local sp = cur[id]
+      if sp then
+        if distance(sp, f) <= PET_REACH then far_near = true else far_waiting = true end
+      end
+    end
+  end
+  local focus_near = pet ~= nil and distance(pet, f) <= PET_REACH
+  local group_gap_ok = not e.pet_group_at or world.now - e.pet_group_at >= PET_GROUP_GAP_MS
+
+  local reason
+  if not p then
+    reason = group_gap_ok and "new" or nil
+  elseif far_near and p.tries < PET_TRIES then
+    reason = "far_near"
+  elseif on_it or (far_waiting and not focus_near) then
+    reason = nil
+  elseif p.confirmed and pet and pet.target_known and p.tries < PET_TRIES then
+    if p.off_since and p.rounds < PET_DRIFT_ROUNDS and world.now - p.off_since >= PET_GRACE_MS
+        and world.now - p.at >= PET_DRIFT_MS then
+      reason = "drift"
+    end
+  elseif pet and pet.target_known and not p.gave_up and p.tries < PET_TRIES
+      and world.now - p.at >= pet_gap(io, p.tries) then
+    reason = "retry"
+  end
+
+  if reason then
+    io.pet_attack()
+    if not p then
+      p = { zone = world.zone, tries = 0, rounds = 0, far_ids = {}, confirmed = false }
+      e.pet_sent[f.id] = p
+    end
+    if reason == "drift" then
+      p.confirmed, p.off_since = false, nil
+      p.rounds = p.rounds + 1
+    end
+    p.at = world.now
+    p.tries = p.tries + 1
+    p.far_ids = copy_set(far_now)
+    if reason == "new" and on_it then p.confirmed, p.off_since = true, nil end
+    e.pet_sent[f.id] = p
+    e.pet_out = true
+    e.pet_group_at, e.pet_group_zone = world.now, world.zone
+  end
+
+  if p and next(far_now) and not on_it and not p.warned then
+    p.warned = true
+    note(e, "A pet is too far from " .. (f.name or "the mob") .. " to take the order", io)
+  end
+  if p and p.gave_up and not p.gave_up_noted then
+    p.gave_up_noted = true
+    note(e, "The pet in the pet window does not take the order on " .. (f.name or "the mob")
+      .. "; stopped sending it", io)
+  end
+  if p and p.confirmed and not on_it and p.off_since and world.now - p.off_since >= PET_GRACE_MS
+      and (p.rounds >= PET_DRIFT_ROUNDS or p.tries >= PET_TRIES) and not p.drift_noted then
+    p.drift_noted = true
+    note(e, "The pet in the pet window keeps leaving " .. (f.name or "the mob") .. "; no longer sending it back", io)
+  end
+end
+
 local function send_pet(e, world, s, io, f, force)
   local pet = world.pet
-  if not ((s.general.pet_attack or force) and pet) then return end
+  if not (s.general.pet_attack or force) then return end
+  if io.pet_group and io.pet_group() and world.pets and #world.pets > 0 then
+    if world.me.feigned or f.mezzed then return end
+    send_pet_group(e, world, io, f)
+    return
+  end
+  if not pet then return end
   if world.me.feigned or f.mezzed then return end
   local far = distance(pet, f) > PET_REACH
   local on_it = pet.target_known and pet.target_id == f.id
@@ -734,6 +869,7 @@ local function fight_over(e, world, s, io)
     e.attack_on, e.attack_at = false, nil
   end
   e.pet_sent = {}
+  e.pet_group_at = nil
   -- A dead mob leaves the pet nothing to be called back from; one dropped alive (ignored) may still hold it.
   if not alive(f) then e.pet_out = false end
   local alive = {}
@@ -882,6 +1018,7 @@ local function hunt(e, world, s, io)
         if e.nav then io.cmd('/nav stop') e.nav = nil end
         e.engage_id, e.engage_since = m.id, world.now
         e.pet_sent[m.id] = nil
+        e.pet_group_at = nil
         e.hunt = nil
         return
       end

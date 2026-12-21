@@ -23,7 +23,8 @@ end
 -- opts: me = {...}, target = spawn, haters = {spawns}, spells = {name = {...}}, ready = {kind:name = true},
 -- spawns = {spawns (by id)}, hunt = {spawns}, paths = {id = length}, pet, group, assist, now, allowed,
 -- mesh = {loaded, complete, built, total}, npcs = {spawns} (the NPCs about, for the counts),
--- items = {name = {slot, sub, ready_in, cast_time, range, self_only, charges, max_charges}} (carried click items)
+-- items = {name = {slot, sub, ready_in, cast_time, range, self_only, needs_target, charges, max_charges}},
+-- abilities = {["kind:name"] = {target_type, needs_target}} (a row's ability targeting)
 function M.world(opts)
   opts = opts or {}
   local me = {
@@ -48,7 +49,7 @@ function M.world(opts)
     haters = haters,
     target = opts.target,
     target_id = opts.target and opts.target.id or 0,
-    pet = opts.pet, group = opts.group, assist = opts.assist,
+    pet = opts.pet, pets = opts.pets, group = opts.group, assist = opts.assist,
     nav_active = opts.nav_active or false,
     stick = opts.stick, move_stuck = opts.move_stuck,
     reach = opts.reach,
@@ -58,6 +59,7 @@ function M.world(opts)
   function w.spawn(id) return by_id[id] end
   function w.spell(name) return (opts.spells or {})[name] end
   function w.item(name) return (opts.items or {})[name] end
+  function w.ability(kind, name) return (opts.abilities or {})[kind .. ":" .. name] end
   function w.ready(row)
     if row.kind == "item" then
       local it = w.item(row.name)
@@ -90,6 +92,7 @@ function M.io()
     io.pet_attacks = io.pet_attacks + 1
     io.lines[#io.lines + 1] = '/pet attack'
   end
+  io.pet_group = function() return false end
   io.consider = function(id, name)
     io.considered = { id = id, name = name }
     return true -- silent packet request; no /consider or /target chat commands

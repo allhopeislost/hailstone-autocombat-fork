@@ -10,6 +10,13 @@ local function setup(given)
   return s, e, io
 end
 
+local function triune_setup(given)
+  local s, e, io = setup(given)
+  io.pet_group = function() return true end
+  io.pet_retry_ms = function() return 5000 end
+  return s, e, io
+end
+
 case("engine: manual full targets the mob on you, sticks, attacks, sends the pet, fires a row from each page", function()
   local s, e, io = setup({ abilities = { { name = "Kick", kind = "skill", target = "enemy" } },
     spells = { { name = "Flame Lick", target = "enemy" } } })
@@ -310,6 +317,37 @@ case("engine: a heal on yourself mid-fight targets you, casts, and goes back to 
   w.spell = function() return { gem = 1, ready = true, range = 0, self_only = true } end
   engine.tick(e, w, s, io)
   check(io.has("/cast 1") and not io.has("/target id 1"), "self only: just cast")
+end)
+
+case("engine: a Self AA and a group buff on me cast without changing the target, while an unknown ability keeps the switch", function()
+  -- A self-only AA (Blade Guardian) is cast on the caster without the player's selected target changing.
+  local s, e, io = setup({ abilities = { { name = "Blade Guardian", kind = "aa", target = "self", phase = "combat" } } })
+  local s2, e2, io2 = setup({ spells = { { name = "Group Buff", target = "self", phase = "combat" } } })
+  local s3, e3, io3 = setup({ spells = { { name = "Heal", target = "self", phase = "combat" } } })
+  local s4, e4, io4 = setup({ abilities = { { name = "Old AA", kind = "aa", target = "self", phase = "combat" } } })
+  local mob = fake.spawn({ id = 9 })
+  local w = fake.world({ haters = { mob }, target = mob, me = { combat = true },
+    ready = { ["aa:Blade Guardian"] = true },
+    abilities = { ["aa:Blade Guardian"] = { target_type = "Self", needs_target = false } } })
+  engine.tick(e, w, s, io)
+  eq(io.used[1], "aa:Blade Guardian", "uses the AA")
+  check(not io.has("/target id 1"), "Self AA: no target switch to me")
+  check(not io.has("/attack off"), "Self AA: attack stays on")
+  check(not io.has("/attack on"), "Self AA: not re-enabled")
+  local w2 = fake.world({ haters = { mob }, target = mob, me = { combat = true },
+    spells = { ["Group Buff"] = { gem = 1, ready = true, range = 0, target_type = "Group v2", needs_target = false } } })
+  engine.tick(e2, w2, s2, io2)
+  check(io2.has("/cast 1"), "group buff casts")
+  check(not io2.has("/target id 1") and not io2.has("/attack off"), "group buff: no target switch or attack off")
+  local w3 = fake.world({ haters = { mob }, target = mob, me = { combat = true },
+    spells = { Heal = { gem = 2, ready = true, range = 100, target_type = "Single", needs_target = true } } })
+  engine.tick(e3, w3, s3, io3)
+  local seq = table.concat(io3.lines, "|")
+  check(seq:find("/attack off|/target id 1|/cast 2|/target id 9|/attack on", 1, true) ~= nil, "heal sequence: " .. seq)
+  local w4 = fake.world({ haters = { mob }, target = mob, me = { combat = true }, ready = { ["aa:Old AA"] = true } })
+  engine.tick(e4, w4, s4, io4)
+  check(io4.has("/target id 1"), "unknown ability keeps the safe target switch")
+  eq(io4.used[1], "aa:Old AA", "and still uses the ability")
 end)
 
 case("engine: manual partial fights only the NPC you target once you attack or it is on you, and never moves you", function()
@@ -2348,4 +2386,373 @@ case("engine: switching to Manual Partial stops a successful reposition without 
   check(io.has("/stick off"), "stopped the closer stick")
   eq(e.stick_id, 0, "no new stick")
   check_reach_clean(e, "Partial")
+end)
+
+case("engine: on Triune a new target gets one attack all even when the focused pet is already on it, also with one pet", function()
+  local s, e, io = triune_setup({})
+  local focused = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 9 })
+  local other = fake.spawn({ id = 3, npc = false })
+  local mob = fake.spawn({ id = 9 })
+  engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = focused, pets = { focused, other }, now = 100000 }), s, io)
+  eq(io.pet_attacks, 1, "one order on the new target even though the focused pet is on it")
+  engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = focused, pets = { focused, other }, now = 100100 }), s, io)
+  eq(io.pet_attacks, 1, "not again for the same target")
+
+  local s2, e2, io2 = setup({})
+  engine.tick(e2, fake.world({ haters = { mob }, target = mob, pet = focused, pets = { focused }, now = 100000 }), s2, io2)
+  eq(io2.pet_attacks, 0, "another server keeps the old single-pet behavior")
+
+  local s3, e3, io3 = triune_setup({})
+  engine.tick(e3, fake.world({ haters = { mob }, target = mob, pet = focused, pets = { focused }, now = 100000 }), s3, io3)
+  eq(io3.pet_attacks, 1, "Triune with exactly one pet uses the group path")
+  engine.tick(e3, fake.world({ haters = { mob }, target = mob, pet = focused, pets = { focused }, now = 100100 }), s3, io3)
+  eq(io3.pet_attacks, 1, "and does not repeat while it is on the target")
+end)
+
+case("engine: on Triune far pets get one order when they come within reach and a vanished far pet gives none", function()
+  local s, e, io = triune_setup({})
+  local focused = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 9 })
+  local other = fake.spawn({ id = 3, npc = false, x = 200 })
+  local mob = fake.spawn({ id = 9 })
+  local function tick(now, pets)
+    engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = focused, pets = pets, now = now }), s, io)
+  end
+  tick(100000, { focused, other })
+  eq(io.pet_attacks, 1, "first order")
+  eq(e.pet_sent[9].far_ids[3], true, "far pet remembered")
+  other.x = 100
+  tick(100100, { focused, other })
+  eq(io.pet_attacks, 2, "one resend when it comes near")
+  eq(next(e.pet_sent[9].far_ids), nil, "no far pets left")
+  tick(100200, { focused, other })
+  eq(io.pet_attacks, 2, "not again")
+
+  local s2, e2, io2 = triune_setup({})
+  local f2 = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 9 })
+  local a = fake.spawn({ id = 3, npc = false, x = 200 })
+  local b = fake.spawn({ id = 4, npc = false, x = 200 })
+  local m2 = fake.spawn({ id = 9 })
+  local function tick2(now, pets)
+    engine.tick(e2, fake.world({ haters = { m2 }, target = m2, pet = f2, pets = pets, now = now }), s2, io2)
+  end
+  tick2(100000, { f2, a, b })
+  eq(io2.pet_attacks, 1, "both far: still the first order")
+  eq(e2.pet_sent[9].far_ids[3] and e2.pet_sent[9].far_ids[4], true, "both far pets remembered")
+  a.x = 100
+  tick2(100100, { f2, a, b })
+  eq(io2.pet_attacks, 2, "one comes near: one resend")
+  eq(e2.pet_sent[9].far_ids[4], true, "the other still far")
+  eq(e2.pet_sent[9].tries, 2, "two tries")
+  tick2(100200, { f2, a, b })
+  eq(io2.pet_attacks, 2, "the other still far: no more")
+  tick2(100300, { f2, a })
+  eq(io2.pet_attacks, 2, "a vanished far pet gives no order")
+  eq(next(e2.pet_sent[9].far_ids), nil, "and leaves far_ids")
+  eq(e2.pet_sent[9].tries, 2, "tries kept")
+  b.x = 100
+  tick2(100400, { f2, a, b })
+  eq(io2.pet_attacks, 2, "a known pet returning gives no order")
+  eq(e2.pet_sent[9].tries, 2, "tries still kept")
+end)
+
+case("engine: on Triune focus changes keep the record, while added or returning pets give no extra order", function()
+  local s, e, io = triune_setup({})
+  local p2 = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 0 })
+  local p3 = fake.spawn({ id = 3, npc = false, target_known = true, target_id = 0 })
+  local p4 = fake.spawn({ id = 4, npc = false, target_known = true, target_id = 0 })
+  local mob = fake.spawn({ id = 9 })
+  local function at(now, pet, pets)
+    return fake.world({ haters = { mob }, target = mob, pet = pet, pets = pets or { p2, p3 }, now = now })
+  end
+  engine.tick(e, at(100000, p2), s, io)
+  eq(io.pet_attacks, 1, "first order")
+  eq(e.pet_sent[9].tries, 1, "one try")
+  engine.tick(e, at(100100, p3), s, io)
+  eq(io.pet_attacks, 1, "focus switch does not send")
+  eq(e.pet_sent[9].tries, 1, "nor reset tries")
+  p2.target_id, p3.target_id, p4.target_id = 9, 9, 9
+  engine.tick(e, at(100200, p3), s, io)
+  eq(e.pet_sent[9].confirmed, true, "confirmed on the focused pet")
+  engine.tick(e, at(100300, p3, { p2, p3, p4 }), s, io)
+  eq(io.pet_attacks, 1, "a newly added pet gives no separate order")
+  eq(e.pet_sent[9].tries, 1, "tries unchanged")
+  engine.tick(e, at(110000, p3, { p2, p3, p4 }), s, io)
+  eq(io.pet_attacks, 1, "and no order later while the focused pet is on the target")
+
+  local s2, e2, io2 = triune_setup({})
+  local q2 = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 9 })
+  local q3 = fake.spawn({ id = 3, npc = false })
+  local m2 = fake.spawn({ id = 9 })
+  local function tick2(now, pets)
+    engine.tick(e2, fake.world({ haters = { m2 }, target = m2, pet = q2, pets = pets, now = now }), s2, io2)
+  end
+  tick2(100000, { q2, q3 })
+  eq(io2.pet_attacks, 1, "first order")
+  tick2(100100, { q2 })
+  eq(io2.pet_attacks, 1, "disappearing pet gives no order")
+  eq(e2.pet_sent[9].tries, 1, "tries kept")
+  tick2(100200, { q2, q3 })
+  eq(io2.pet_attacks, 1, "returning pet gives no order")
+  eq(e2.pet_sent[9].tries, 1, "tries still kept")
+end)
+
+case("engine: on Triune the order retries 5/10/20/40 s at most 4 times with multiple pets and notes gave up once about the focused pet", function()
+  local s, e, io = triune_setup({})
+  local pet = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 0 })
+  local other = fake.spawn({ id = 3, npc = false })
+  local mob = fake.spawn({ id = 9, name = "a gnoll" })
+  local function at(now)
+    engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = pet, pets = { pet, other }, now = now }), s, io)
+  end
+  at(100000)
+  eq(io.pet_attacks, 1, "first")
+  at(104900)
+  eq(io.pet_attacks, 1, "inside the first gap")
+  at(105000)
+  eq(io.pet_attacks, 2, "after 5 s")
+  at(114900)
+  eq(io.pet_attacks, 2, "inside the second gap")
+  at(115000)
+  eq(io.pet_attacks, 3, "after 10 s")
+  at(134900)
+  eq(io.pet_attacks, 3, "inside the third gap")
+  at(135000)
+  eq(io.pet_attacks, 4, "after 20 s")
+  at(174900)
+  eq(io.pet_attacks, 4, "inside the last gap")
+  at(175000)
+  eq(io.pet_attacks, 4, "gave up after 40 s")
+  eq(e.pet_sent[9].gave_up, true, "gave up flagged")
+  at(300000)
+  eq(io.pet_attacks, 4, "never more")
+  local said = 0
+  for _, l in ipairs(e.log) do
+    if l:find("The pet in the pet window does not take the order on a gnoll", 1, true) then said = said + 1 end
+  end
+  eq(said, 1, "noted once about the pet in the pet window")
+end)
+
+case("engine: on Triune an older client gets one order on a new target, and one more when a far pet comes near", function()
+  local s, e, io = triune_setup({})
+  local pet = fake.spawn({ id = 2, npc = false, target_known = false, target_id = 0, x = 200 })
+  local mob = fake.spawn({ id = 9 })
+  local function at(now)
+    engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = pet, pets = { pet }, now = now }), s, io)
+  end
+  at(100000)
+  eq(io.pet_attacks, 1, "sent")
+  at(500000)
+  eq(io.pet_attacks, 1, "no timed retry without target_known")
+  pet.x = 100
+  at(500100)
+  eq(io.pet_attacks, 2, "one far->near resend")
+  at(600000)
+  eq(io.pet_attacks, 2, "no more")
+end)
+
+case("engine: on Triune a pet moving around the reach limit gets at most four orders", function()
+  local s, e, io = triune_setup({})
+  local pet = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 0, x = 200 })
+  local mob = fake.spawn({ id = 9 })
+  local function at(now)
+    engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = pet, pets = { pet }, now = now }), s, io)
+  end
+  at(100000)
+  eq(io.pet_attacks, 1, "first far")
+  pet.x = 100
+  at(100100)
+  eq(io.pet_attacks, 2, "near resend")
+  pet.x = 200
+  at(100200)
+  eq(io.pet_attacks, 2, "far again does not send by itself")
+  at(110100)
+  eq(io.pet_attacks, 3, "timed retry sees the pet far")
+  pet.x = 100
+  at(110200)
+  eq(io.pet_attacks, 4, "near resend counts as the fourth order")
+  pet.x = 200
+  at(120200)
+  eq(io.pet_attacks, 4, "no fifth order")
+  pet.x = 100
+  at(120300)
+  eq(io.pet_attacks, 4, "near again gives no fifth")
+  pet.x = 200
+  at(200000)
+  eq(io.pet_attacks, 4, "never a fifth")
+  eq(e.pet_sent[9].tries, 4, "cap of four orders")
+end)
+
+case("engine: on Triune target switches keep one record and wait 2 s between group orders, while zone change and pause start fresh", function()
+  local s, e, io = triune_setup({})
+  local pet = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 0 })
+  local a = fake.spawn({ id = 9 })
+  local b = fake.spawn({ id = 10 })
+  local function at(now, target, zone, pet_target)
+    pet.target_id = pet_target or 0
+    return fake.world({ haters = { a, b }, target = target, pet = pet, pets = { pet }, now = now,
+      zone = zone or "testzone" })
+  end
+  engine.tick(e, at(100000, a), s, io)
+  eq(io.pet_attacks, 1, "first target order")
+  e.force_id = 10
+  engine.tick(e, at(100100, b), s, io)
+  eq(io.pet_attacks, 1, "a new target waits for the 2 s group gap")
+  eq(e.pet_sent[9], nil, "the old target record is removed")
+  eq(e.pet_sent[10], nil, "no B record before its order")
+  e.force_id = 9
+  engine.tick(e, at(100200, a), s, io)
+  eq(io.pet_attacks, 1, "switching back inside the gap sends nothing")
+  engine.tick(e, at(101900, a), s, io)
+  eq(io.pet_attacks, 1, "still inside the 2 s gap")
+  engine.tick(e, at(102000, a), s, io)
+  eq(io.pet_attacks, 2, "the current target gets its order after 2 s")
+  eq(e.pet_sent[9].tries, 1, "fresh record and tries after target switches")
+  e.force_id = 10
+  engine.tick(e, at(102100, b), s, io)
+  eq(io.pet_attacks, 2, "B still waits inside the gap")
+  eq(e.pet_sent[9], nil, "A record removed on B")
+  engine.tick(e, at(103900, b), s, io)
+  eq(io.pet_attacks, 2, "B still waits at 1.8 s")
+  engine.tick(e, at(104000, b), s, io)
+  eq(io.pet_attacks, 3, "B gets its order after 2 s")
+  eq(e.pet_sent[10].tries, 1, "B fresh")
+  e.force_id = 9
+  engine.tick(e, at(104100, a, "otherzone"), s, io)
+  eq(io.pet_attacks, 4, "zone change starts fresh immediately")
+  eq(e.pet_sent[9].zone, "otherzone", "new zone record")
+  eq(e.pet_sent[9].tries, 1, "fresh tries")
+  engine.pause(e, io)
+  engine.start(e, io)
+  io.clear()
+  engine.tick(e, at(104200, a, "otherzone"), s, io)
+  eq(io.pet_attacks, 1, "after pause a new order goes immediately")
+  eq(e.pet_sent[9].tries, 1, "fresh tries after pause")
+end)
+
+case("engine: on Triune a parked far pet does not block timed retries while the focused pet is near", function()
+  local s, e, io = triune_setup({})
+  local focused = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 0 })
+  local parked = fake.spawn({ id = 3, npc = false, x = 200 })
+  local mob = fake.spawn({ id = 9 })
+  local function at(now)
+    engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = focused, pets = { focused, parked },
+      now = now }), s, io)
+  end
+  at(100000)
+  eq(io.pet_attacks, 1, "initial order includes the far pet")
+  eq(e.pet_sent[9].far_ids[3], true, "parked pet remembered")
+  at(104900)
+  eq(io.pet_attacks, 1, "not before the retry gap")
+  at(105000)
+  eq(io.pet_attacks, 2, "timed retry continues despite the parked far pet")
+  eq(e.pet_sent[9].far_ids[3], true, "parked pet still remembered after that order")
+  at(110000)
+  eq(io.pet_attacks, 2, "still waits its next gap")
+  parked.x = 100
+  at(110100)
+  eq(io.pet_attacks, 3, "far->near resend for the parked pet")
+  eq(next(e.pet_sent[9].far_ids), nil, "no far pets left")
+end)
+
+case("engine: on Triune pause calls pet_back_off once and feign or mez blocks the group order", function()
+  local s, e, io = triune_setup({})
+  local backed = 0
+  io.pet_back_off = function() backed = backed + 1 end
+  local pet = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 9 })
+  local mob = fake.spawn({ id = 9 })
+  engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = pet, pets = { pet }, now = 100000 }), s, io)
+  eq(io.pet_attacks, 1, "sent")
+  engine.pause(e, io)
+  eq(backed, 1, "back off once")
+  engine.pause(e, io)
+  eq(backed, 1, "not again when already paused")
+
+  local s2, e2, io2 = triune_setup({})
+  engine.tick(e2, fake.world({ haters = { mob }, target = mob, pet = pet, pets = { pet }, me = { feigned = true },
+    now = 100000 }), s2, io2)
+  eq(io2.pet_attacks, 0, "no order while feigned")
+  local s3, e3, io3 = triune_setup({})
+  local mez = fake.spawn({ id = 9, mezzed = true })
+  engine.tick(e3, fake.world({ haters = { mez }, target = mez, pet = pet, pets = { pet }, now = 100000 }), s3, io3)
+  eq(io3.pet_attacks, 0, "no order at a mezzed mob")
+end)
+
+case("engine: on Triune a confirmed pet that keeps leaving is sent back at most three times and noted once", function()
+  local s, e, io = triune_setup({})
+  local pet = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 9 })
+  local mob = fake.spawn({ id = 9, name = "a gnoll" })
+  local function at(now, target_id)
+    pet.target_id = target_id
+    engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = pet, pets = { pet }, now = now }), s, io)
+  end
+  at(100000, 9)
+  eq(io.pet_attacks, 1, "new target order")
+  eq(e.pet_sent[9].confirmed, true, "confirmed")
+  at(100100, 0)
+  at(104900, 0)
+  eq(io.pet_attacks, 1, "not before the 5 s drift gap")
+  at(105000, 0)
+  eq(io.pet_attacks, 2, "first drift order")
+  eq(e.pet_sent[9].rounds, 1, "first round")
+  eq(e.pet_sent[9].tries, 2, "drift order counts in tries")
+  at(105100, 9)
+  eq(e.pet_sent[9].confirmed, true, "confirmed again")
+  at(105200, 0)
+  at(109900, 0)
+  eq(io.pet_attacks, 2, "second round not before 5 s")
+  at(110000, 0)
+  eq(io.pet_attacks, 3, "second drift order")
+  eq(e.pet_sent[9].rounds, 2, "second round counted")
+  eq(e.pet_sent[9].tries, 3, "tries keep counting")
+  at(110100, 9)
+  at(110200, 0)
+  at(114900, 0)
+  eq(io.pet_attacks, 3, "third round not before 5 s")
+  at(115000, 0)
+  eq(io.pet_attacks, 4, "third drift order")
+  eq(e.pet_sent[9].rounds, 3, "third round counted")
+  eq(e.pet_sent[9].tries, 4, "four-order cap reached")
+  at(115100, 9)
+  at(115200, 0)
+  at(125000, 0)
+  eq(io.pet_attacks, 4, "no fourth drift order after the cap")
+  eq(e.pet_sent[9].rounds, 3, "still three rounds")
+  local noted = 0
+  for _, l in ipairs(e.log) do
+    if l:find("The pet in the pet window keeps leaving a gnoll", 1, true) then noted = noted + 1 end
+  end
+  eq(noted, 1, "noted once")
+  at(130000, 0)
+  eq(io.pet_attacks, 4, "still no more orders")
+  noted = 0
+  for _, l in ipairs(e.log) do
+    if l:find("The pet in the pet window keeps leaving a gnoll", 1, true) then noted = noted + 1 end
+  end
+  eq(noted, 1, "still noted once")
+end)
+
+case("engine: on Triune a confirmed pet that leaves after the order cap is noted once without another order", function()
+  local s, e, io = triune_setup({})
+  local pet = fake.spawn({ id = 2, npc = false, target_known = true, target_id = 0 })
+  local mob = fake.spawn({ id = 9, name = "a gnoll" })
+  local function at(now, target_id)
+    pet.target_id = target_id
+    engine.tick(e, fake.world({ haters = { mob }, target = mob, pet = pet, pets = { pet }, now = now }), s, io)
+  end
+  at(100000, 0)
+  at(105000, 0)
+  at(115000, 0)
+  at(135000, 0)
+  eq(io.pet_attacks, 4, "cap reached")
+  at(135100, 9)
+  eq(e.pet_sent[9].confirmed, true, "confirmed")
+  at(135200, 0)
+  eq(io.pet_attacks, 4, "no drift order at the cap")
+  at(137000, 0)
+  eq(io.pet_attacks, 4, "still no order")
+  local noted = 0
+  for _, l in ipairs(e.log) do
+    if l:find("The pet in the pet window keeps leaving a gnoll", 1, true) then noted = noted + 1 end
+  end
+  eq(noted, 1, "keeps-leaving note once even before three rounds")
 end)
