@@ -61,6 +61,26 @@ case("session: marks and windows answer what their windows draw, each kept as se
   check(ui.marks().xtargets ~= nil, "marks still answers while settings are open")
 end)
 
+-- The compact window's answer: the fields it reads, kept a tenth of a second; the commands that change them show in it.
+case("session: view answers the compact window's fields, kept a tenth of a second", function()
+  local tick, _, _, ui = session(profiles.load(nil, settings.repair), fake.world())
+  tick()
+  eq(ui.keeps.view, 0.1, "view is kept a tenth of a second")
+  local v = ui.view()
+  eq(v.open, true, "the compact window shows from the start")
+  eq(v.settings_open, false, "settings closed")
+  check(type(v.running) == "boolean", "running says whether it runs")
+  if not v.running then eq(v.status, "Paused", "paused says so") end
+  eq(v.burn, false, "no burn from the start")
+  check(type(v.allowed) == "table", "allowed is a table of modes")
+  check(v.rev ~= nil, "the settings' revision is there")
+  ui.command("close")
+  eq(ui.view().open, false, "closed by its close button")
+  ui.command("settings")
+  eq(ui.view().settings_open, true, "settings shown by its command")
+  eq(ui.windows().settings_open, true, "the closed-window answer agrees")
+end)
+
 case("session: switching from assist to manual ends follow", function()
   local store = profiles.load({ mode = "assist", assist = { follow = true } }, settings.repair)
   profiles.create(store, "Manual", nil, {}, settings.defaults, settings.repair)
