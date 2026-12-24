@@ -1944,6 +1944,10 @@ end
 ui.window("Auto Combat", function()
   live.P = live.P or hs.Plugin("autocombat")
   if not live.P or not hs.InGame() then fromChar.names = nil return end
+  -- Closed, with its settings closed too, it asks only whether either is shown (kept a tenth of a second); the whole
+  -- state is read while one of them is open. An older script has no `windows` and answers nil: it reads the state.
+  local shown = live.P.windows()
+  if shown and not shown.open and not shown.settings_open then fromChar.names = nil return end
   local st = live.P.state()
   if not st then live.P = nil end -- the script stopped: ask for it again next time
   live.st = st or {}
@@ -1978,7 +1982,8 @@ end)
 -- lib/xtarget.lua, or the script is not running).
 ui.window("Extended Target", function()
   live.P = live.P or hs.Plugin("autocombat")
-  local st = xtarget and live.P and live.P.state()
+  -- Its marks (kept a quarter second); a script without them answers nil, and the whole state is read as before.
+  local st = xtarget and live.P and (live.P.marks() or live.P.state())
   if not st then
     if xtarget then live.P = nil end -- the script stopped (or is not running): ask for it again next time
     return ui.base_window()
